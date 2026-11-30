@@ -68,6 +68,47 @@ public interface IZoneTreeMaintenance<TKey, TValue>
   long TotalRecordCount { get; }
 
   /// <summary>
+  /// Counts the records of the disk segments, the active one and the bottom ones, whose keys
+  /// are in [<paramref name="lower"/>, <paramref name="upper"/>), from their positions,
+  /// without reading the records.
+  /// </summary>
+  /// <param name="lower">The inclusive lower bound.</param>
+  /// <param name="upper">The exclusive upper bound.</param>
+  /// <param name="estimate">If true, the positions come from the sparse arrays in memory
+  /// without disk reads, each less than half a sparse array step from the exact one.
+  /// Otherwise each bound is searched in every segment, which can read a block.</param>
+  /// <returns>The number of disk records in the range.</returns>
+  /// <remarks>
+  /// Records in memory are not counted. A key written again after its segment moved into the
+  /// bottom layer is stored in several disk segments and counts once in each, and so does a
+  /// deleted key's tombstone until a merge drops it; in a transactional tree, so does every
+  /// version a snapshot still needs. The count is therefore an estimate of the keys in the
+  /// range; an iterator counts them exactly.
+  /// </remarks>
+  long CountDiskRecords(in TKey lower, in TKey upper, bool estimate = false);
+
+  /// <summary>
+  /// Returns keys that split the disk records with keys in [<paramref name="lower"/>,
+  /// <paramref name="upper"/>) into <paramref name="partCount"/> parts of about equal record
+  /// counts, over the active disk segment and the bottom segments: ascending, distinct and
+  /// strictly between the bounds. They are fewer than <paramref name="partCount"/> - 1 when
+  /// the range holds few keys.
+  /// </summary>
+  /// <param name="lower">The inclusive lower bound.</param>
+  /// <param name="upper">The exclusive upper bound.</param>
+  /// <param name="partCount">The number of parts.</param>
+  /// <returns>The split keys.</returns>
+  /// <remarks>
+  /// Each disk segment offers keys at evenly spaced positions of the range, in proportion to
+  /// its records, and the split keys are their weighted quantiles. The keys and positions come
+  /// from the sparse arrays in memory where the segments have them, so the call reads nothing
+  /// from the disk. Records in memory are not counted; they fall into the parts their keys
+  /// belong to. A key stored in several segments weighs once in each, as in
+  /// <see cref="CountDiskRecords"/>.
+  /// </remarks>
+  TKey[] GetDiskSplitKeys(in TKey lower, in TKey upper, int partCount);
+
+  /// <summary>
   /// true if merge operation is running, otherwise false.
   /// </summary>
   bool IsMerging { get; }
