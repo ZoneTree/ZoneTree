@@ -1,6 +1,7 @@
 using ZoneTree.Collections;
 using ZoneTree.Options;
 using ZoneTree.Segments;
+using ZoneTree.Segments.InMemory;
 using ZoneTree.Segments.NullDisk;
 
 namespace ZoneTree.Core;
@@ -21,6 +22,7 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
     // readable after they move forward or merge, as they must for iterators
     // that are already open.
     IMutableSegment<TKey, TValue> mutableSegment = null;
+    IngestSegment<TKey, TValue>[] ingestSegments = [];
     IReadOnlySegment<TKey, TValue>[] roSegments;
     IDiskSegment<TKey, TValue> diskSegment = null;
     IDiskSegment<TKey, TValue>[] bottomSegments = null;
@@ -28,7 +30,11 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
       lock (SegmentLock)
       {
         if (includeMutableSegment)
+        {
+          // The ingest segments hold writes of running transactions, as the mutable segment does.
+          ingestSegments = IngestSegments;
           mutableSegment = MutableSegment;
+        }
         roSegments = ReadOnlySegmentQueue.ToLastInFirstArray();
         if (includeDiskSegment)
         {
@@ -50,10 +56,13 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
     try
     {
       var seekableIterators = new List<ISeekableIterator<TKey, TValue>>(
+          ingestSegments.Length +
           (mutableSegment == null ? 0 : 1) +
           roSegments.Length +
           (diskSegment == null ? 0 : 1) +
           (bottomSegments?.Length ?? 0));
+      foreach (var ingestSegment in ingestSegments)
+        seekableIterators.Add(ingestSegment.GetSeekableIterator());
       if (mutableSegment != null)
         seekableIterators.Add(mutableSegment.GetSeekableIterator());
       foreach (var roSegment in roSegments)

@@ -6,6 +6,8 @@ using ZoneTree.Core;
 using ZoneTree.Exceptions;
 using ZoneTree.Logging;
 using ZoneTree.Options;
+using ZoneTree.Segments;
+using ZoneTree.Segments.InMemory;
 using ZoneTree.Transactional.Conflicts;
 using ZoneTree.Transactional.Versioning;
 
@@ -62,7 +64,7 @@ public sealed class MvccZoneTree<TKey, TValue> :
   /// </summary>
   const long ClockReservationSize = 1 << 20;
 
-  const long PendingStatus = 1;
+  internal const long PendingStatus = 1;
 
   readonly IRefComparer<TKey> Comparer;
 
@@ -186,6 +188,7 @@ public sealed class MvccZoneTree<TKey, TValue> :
     ConflictIndex = new ConflictIndex<TKey>(Comparer);
     HasDurableWriteAheadLog =
         options.WriteAheadLogOptions.Mode != WriteAheadLogMode.None;
+    MinimumIngestRecordCount = options.MutableSegmentMaxItemCount;
     Recover();
     ValidateSchema(options);
     StorageMaintenance.OnMergeOperationEnded += OnMergeOperationEnded;
@@ -573,9 +576,10 @@ public sealed class MvccZoneTree<TKey, TValue> :
     var replicator = CommitReplicator;
     object captured = null;
     TKey[] keys;
+    var ingest = transaction.PreparedIngest;
     try
     {
-      keys = transaction.GetWrittenKeys();
+      keys = transaction.GetCommitKeys();
       if (replicator != null)
         captured = replicator.Capture(transaction.TransactionId, keys);
     }
@@ -596,7 +600,7 @@ public sealed class MvccZoneTree<TKey, TValue> :
         // Prepared commits reserve their keys too, even while invisible during sync.
         hasConflict =
             LastPreparedCommitTimestamp > transaction.SnapshotTimestamp &&
-            transaction.ConflictsWith(ConflictIndex);
+            transaction.ConflictsWith(ConflictIndex, keys);
         if (!hasConflict)
         {
           lock (StateLock)
@@ -609,6 +613,11 @@ public sealed class MvccZoneTree<TKey, TValue> :
           LastPreparedCommitTimestamp = commitTimestamp;
           if (durable || PendingCommits.Count != 0 || replicator != null)
             pending = new PendingCommit(transaction, !durable && replicator == null) { Durable = durable };
+          // The merged disk segment goes in before the commit record, which the WAL may make durable
+          // at any time after its append. Until the commit record, its versions belong to an active
+          // transaction, and their pending status record rolls them back after a crash.
+          if (ingest != null)
+            CoreStorage.AttachIngestMerge(ingest.Merge, ingest.Segment);
           // The commit point: a single record, durable with the next WAL sync. A replicated tree's
           // replication writes it on every replica once they hold the commit, so a commit its
           // replicas lack never looks committed here. Replications start in commit order, under the lock.
@@ -628,6 +637,12 @@ public sealed class MvccZoneTree<TKey, TValue> :
         entry.CommitTimestamp = commitTimestamp;
         // Read after the commit record was written, so it is at or after its segment.
         entry.CommitSegmentId = StorageMaintenance.MutableSegment.SegmentId;
+        // The disk segment holds the records now; the memory of the ingest segment can go.
+        if (ingest != null)
+        {
+          transaction.IngestSegment = null;
+          ingest.Segment = null;
+        }
         if (pending == null)
           PublishCommit(transaction, false);
         else
@@ -787,12 +802,202 @@ public sealed class MvccZoneTree<TKey, TValue> :
     }
   }
 
+  /// <summary>
+  /// The storage tree, whose ingest segments only this assembly uses.
+  /// </summary>
+  ZoneTree<VersionedKey<TKey>, VersionedValue<TValue>> CoreStorage =>
+      (ZoneTree<VersionedKey<TKey>, VersionedValue<TValue>>)Storage;
+
+  /// <summary>
+  /// True if transactions can ingest their writes: the tree has a write ahead log, which makes the
+  /// clock and the commit records durable, and replicates no commits, whose replicas would lack the
+  /// ingested records.
+  /// </summary>
+  internal bool CanIngest =>
+      HasDurableWriteAheadLog &&
+      CommitReplicator == null &&
+      !IsReadOnly &&
+      Storage is ZoneTree<VersionedKey<TKey>, VersionedValue<TValue>>;
+
+  internal IngestSegment<VersionedKey<TKey>, VersionedValue<TValue>> AddIngestSegment()
+      => CoreStorage.AddIngestSegment();
+
+  /// <summary>
+  /// The fewest written keys a commit merges into the disk segment; fewer go through the write ahead
+  /// log at the commit. An ingest costs a few disk syncs and a merge that rewrites the parts it
+  /// overlaps, at least the boundary part, so it pays off once the transaction alone fills a mutable
+  /// segment: writes through the mutable segment merge at least as often. Default: the mutable
+  /// segment's maximum item count.
+  /// </summary>
+  public int MinimumIngestRecordCount { get; set; }
+
+  /// <summary>
+  /// The ingest segment of a commit, merged into a new disk segment that no metadata refers to yet.
+  /// </summary>
+  internal sealed class PreparedIngest
+  {
+    internal IngestSegment<VersionedKey<TKey>, VersionedValue<TValue>> Segment;
+
+    internal ZoneTree<VersionedKey<TKey>, VersionedValue<TValue>>.IngestMerge Merge;
+
+    /// <summary>
+    /// The user keys of the segment, distinct and ascending.
+    /// </summary>
+    internal TKey[] Keys;
+  }
+
+  /// <summary>
+  /// Drops the merged segment of a prepared ingest unless the commit attached it, and lets the
+  /// merges of the disk segment go on. Called on the thread that prepared it, once the commit
+  /// attached the segment or failed.
+  /// </summary>
+  internal void ReleaseIngest(MvccTransaction<TKey, TValue> transaction)
+  {
+    var merge = transaction.PreparedIngest?.Merge;
+    if (merge != null)
+      CoreStorage.ReleaseIngestMerge(merge);
+  }
+
+  /// <summary>
+  /// Prepares the ingest segment of a committing transaction, after its operations stopped and before
+  /// the commit gate. The segment is merged into a new disk segment for the commit to attach, unless a
+  /// segment newer than the disk segment holds one of its keys; then its records go through the write
+  /// ahead log instead, and the commit goes on like any other.
+  /// </summary>
+  /// <remarks>
+  /// <para>
+  /// Reads stop at the first visible version of a key, newest segment first, which must be its newest
+  /// committed version. The merge puts the versions of the segment in the disk segment, next to the
+  /// older versions it holds, newest first. So no segment that reads visit before the disk segment may
+  /// hold an older version of those keys: the check below finds none of them in the mutable and
+  /// read-only segments. A version of those keys written after the check belongs to a transaction
+  /// that either commits after this one, and so is newer, or commits first, and so makes this one
+  /// conflict, or never commits. A version that a merge moves into the disk segment meanwhile is
+  /// merged with the segment, newest first. The bottom segments are older than the disk segment.
+  /// </para>
+  /// <para>
+  /// The merge holds the merger lock of the disk segment until the commit attached its output or
+  /// failed, so no merge of read-only segments replaces the disk segment meanwhile.
+  /// </para>
+  /// <para>
+  /// The write ahead log is synced before the merge. It holds the pending status record of the
+  /// transaction, which a recovery that kept the merged segment but lost the commit record needs to
+  /// roll the versions back, and the clock reservation that covers the transaction id, without which
+  /// such a recovery could give the id to another transaction, whose commit would publish the versions.
+  /// </para>
+  /// </remarks>
+  internal void PrepareIngest(MvccTransaction<TKey, TValue> transaction)
+  {
+    var segment = transaction.IngestSegment;
+    var capacity = (int)segment.Length;
+    var keys = new VersionedKey<TKey>[capacity];
+    var values = new VersionedValue<TValue>[capacity];
+    var userKeys = new TKey[capacity];
+    int count = 0, dataCount = 0;
+    var iterator = segment.GetSeekableIterator();
+    while (count < capacity && iterator.Next())
+    {
+      var key = iterator.CurrentKey;
+      keys[count] = key;
+      values[count++] = iterator.CurrentValue;
+      if (key.Kind == VersionedKeyKind.Data)
+        userKeys[dataCount++] = key.Key;
+    }
+    if (dataCount == 0)
+    {
+      // The transaction wrote nothing to ingest.
+      CoreStorage.RemoveIngestSegment(segment);
+      transaction.IngestSegment = null;
+      return;
+    }
+    Array.Resize(ref userKeys, dataCount);
+    if (dataCount < MinimumIngestRecordCount || !AreAbsentAboveDiskSegment(userKeys))
+    {
+      transaction.WriteIngestedRecordsToStorage(keys, values, count);
+      CoreStorage.RemoveIngestSegment(segment);
+      transaction.IngestSegment = null;
+      return;
+    }
+    Storage.SyncWalAsync().GetAwaiter().GetResult();
+    var merge = CoreStorage.MergeIntoDiskSegment(keys, values, count);
+    transaction.PreparedIngest = new PreparedIngest
+    {
+      Segment = segment,
+      Merge = merge,
+      Keys = userKeys,
+    };
+  }
+
+  /// <summary>
+  /// Checks that the mutable and read-only segments hold no record of the keys, which are
+  /// distinct and ascending. Each step finds the first stored key at or after the current key and
+  /// skips the keys before it, so keys that interleave with few stored ones take few steps. Keys that
+  /// interleave with many take too many, and count as present.
+  /// </summary>
+  bool AreAbsentAboveDiskSegment(TKey[] keys)
+  {
+    var storage = CoreStorage;
+    // A step costs a few seeks, which is little next to writing the keys. The transaction's own writes
+    // before the ingest began, such as the first rows of a bulk load, can interleave with the keys.
+    var maximumSteps = 4096 + keys.Length / 8;
+    var i = 0;
+    for (var step = 0; i < keys.Length; ++step)
+    {
+      if (step == maximumSteps)
+        return false;
+      // The first version of a key sorts first, and data records sort after the system records.
+      if (!storage.TryFindFirstKeyAboveDiskSegment(
+          VersionedKey<TKey>.Data(in keys[i], long.MaxValue), out var first))
+        return true;
+      if (Comparer.Compare(in first.Key, in keys[i]) == 0)
+        return false;
+      i = LowerBound(keys, i + 1, in first.Key);
+    }
+    return true;
+  }
+
+  /// <summary>
+  /// The first index at or after the start whose key is at or after the given one.
+  /// </summary>
+  int LowerBound(TKey[] keys, int start, in TKey key)
+  {
+    int low = start, high = keys.Length;
+    while (low < high)
+    {
+      var middle = low + (high - low) / 2;
+      if (Comparer.Compare(in keys[middle], in key) < 0)
+        low = middle + 1;
+      else
+        high = middle;
+    }
+    return low;
+  }
+
+  /// <summary>
+  /// Removes the ingest segment of a rolled back transaction from the reads. Its merged segment, if
+  /// any, goes when the commit releases it. Returns true if the merged segment may be attached: its
+  /// versions are in the disk segment without deletions.
+  /// </summary>
+  bool DiscardIngest(MvccTransaction<TKey, TValue> transaction)
+  {
+    CoreStorage.RemoveIngestSegment(transaction.IngestSegment);
+    var merge = transaction.PreparedIngest?.Merge;
+    if (merge == null || !merge.IsAttaching)
+      return false;
+    Logger.LogError($"The commit of transaction {transaction.TransactionId} failed after it attached its ingested records to the disk segment. The transaction stays registered as rolled back, so its versions stay invisible.", null);
+    return true;
+  }
+
   internal void Rollback(MvccTransaction<TKey, TValue> transaction)
   {
     var entry = transaction.Entry;
     var isDeleted = false;
     // Readers and merges ignore the versions from now on.
     entry.State = TransactionState.Aborted;
+    var hasIngest = transaction.IngestSegment != null;
+    // The versions of an ingested segment that may be attached have no deletions:
+    // the entry stays for good, so readers and merges keep ignoring them.
+    var isIngestAttached = hasIngest && DiscardIngest(transaction);
     if (!transaction.HasWrites)
     {
       Entries.TryRemove(entry.Id, out _);
@@ -801,11 +1006,19 @@ public sealed class MvccZoneTree<TKey, TValue> :
     {
       try
       {
-        DeleteVersions(transaction);
-        // Delete the status after its versions. An explicit WAL sync is needed
-        // to guarantee that all of these deletions survive a crash together.
-        Storage.ForceDelete(VersionedKey<TKey>.TransactionStatus(transaction.TransactionId));
-        isDeleted = true;
+        if (transaction.HasLoggedWrites)
+        {
+          DeleteVersions(transaction);
+          // Delete the status after its versions. An explicit WAL sync is needed
+          // to guarantee that all of these deletions survive a crash together.
+          // Versions merged into the disk segment have no deletions: their status stays pending,
+          // so a recovery rolls them back too.
+          if (!isIngestAttached)
+            Storage.ForceDelete(VersionedKey<TKey>.TransactionStatus(transaction.TransactionId));
+        }
+        // The versions of an ingest segment were never stored: once no transaction that began
+        // before the rollback is active, no reader holds the segment.
+        isDeleted = !isIngestAttached;
       }
       catch (Exception e)
       {

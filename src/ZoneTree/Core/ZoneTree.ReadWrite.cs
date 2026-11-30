@@ -60,7 +60,15 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
   {
     // Segments are read in the order TryGet reads them, newest first and without
     // the tree locks. A segment that moves forward or merges during the visit can
-    // be read twice, but no record is missed.
+    // be read twice, but no record is missed. The ingest segments of large transactions
+    // come first: they hold only versions of their transactions, which are newer than
+    // any copy of those versions in the other segments.
+    var ingestSegments = IngestSegments;
+    foreach (var segment in ingestSegments)
+    {
+      if (segment.Visit(in key, ref visitor) == SegmentVisitAction.Stop)
+        return;
+    }
     if (MutableSegment.Visit(in key, ref visitor) == SegmentVisitAction.Stop)
       return;
     foreach (var segment in ReadOnlySegmentQueue.Items)

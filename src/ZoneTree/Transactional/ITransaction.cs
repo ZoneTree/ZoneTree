@@ -152,6 +152,24 @@ public interface ITransaction<TKey, TValue> : IReadTransaction<TKey, TValue>
   }
 
   /// <summary>
+  /// Makes the later writes of a large transaction skip the write ahead log and the mutable segment:
+  /// they go to a segment in memory that only this transaction's reads see, and the commit merges them
+  /// into the disk segment, reusing the parts of the disk segment they do not overlap. Returns false if
+  /// the tree cannot ingest, such as without a write ahead log or when it replicates its commits; the
+  /// writes then go on as before.
+  /// </summary>
+  /// <remarks>
+  /// The commit ingests when the transaction wrote at least
+  /// <see cref="Mvcc.MvccZoneTree{TKey, TValue}.MinimumIngestRecordCount"/> keys and the mutable and
+  /// read-only segments hold none of them: inserts of new keys, such as a bulk load into a new table or
+  /// index. Otherwise, it writes the records through the write ahead log first, as the writes would have
+  /// gone without this call. The merged segment and its metadata record are synced before the commit
+  /// point, so a commit that ingests costs a few disk syncs, and it waits for a running merge of the
+  /// disk segment. Reads, conflicts and isolation are unchanged.
+  /// </remarks>
+  bool EnableIngest() => false;
+
+  /// <summary>
   /// Commits the transaction. The commit becomes durable with the next write ahead log sync.
   /// </summary>
   /// <remarks>
