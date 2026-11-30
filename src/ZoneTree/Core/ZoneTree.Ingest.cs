@@ -24,11 +24,6 @@ public sealed partial class ZoneTree<TKey, TValue>
   /// </summary>
   volatile IngestSegment<TKey, TValue>[] IngestSegments = [];
 
-  /// <summary>
-  /// The fewest records a part written from an ingest run holds when the parts are written on
-  /// several threads.
-  /// </summary>
-  const int MinimumIngestPartLength = 1 << 18;
 
   /// <summary>
   /// Creates an ingest segment and adds it to the segments that reads visit, before all others.
@@ -217,12 +212,16 @@ public sealed partial class ZoneTree<TKey, TValue>
       return false;
     var start = run.CurrentIndex;
     var count = run.Count - start;
-    if (count < 2 * MinimumIngestPartLength)
-      return false;
+    // Parts hold the record counts the disk segment options give parts, so a later merge reuses
+    // them: it rewrites a part of MinimumRecordCount records or fewer. Smaller parts would make
+    // every merge after the ingest rewrite them. Each part is written on its own thread.
+    var minimumPartLength = Options.DiskSegmentOptions.MinimumRecordCount;
     var maximumPartLength = Options.DiskSegmentOptions.MaximumRecordCount;
-    var partCount = Math.Max(
-        (int)Math.Min(Environment.ProcessorCount, count / MinimumIngestPartLength),
-        (int)((count + (long)maximumPartLength - 1) / maximumPartLength));
+    if (count < 2L * (minimumPartLength + 1))
+      return false;
+    var partCount = (int)Math.Max(
+        Math.Min(Environment.ProcessorCount, count / (minimumPartLength + 1)),
+        (count + (long)maximumPartLength - 1) / maximumPartLength);
     var bounds = new int[partCount + 1];
     for (var i = 0; i <= partCount; ++i)
       bounds[i] = start + (int)((long)count * i / partCount);

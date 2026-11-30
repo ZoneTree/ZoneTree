@@ -365,10 +365,15 @@ public sealed class MvccIngestTests
   public void ALargeIngestWritesPartsOnSeveralThreads()
   {
     var files = new InMemoryFileStreamProvider();
-    // The default part sizes.
+    const int minimumPartLength = 50_000;
     var factory = new ZoneTreeFactory<int, int>(files)
         .SetDataDirectory("data")
         .SetLogger(SilentTestLogger.Instance)
+        .ConfigureDiskSegmentOptions(options =>
+        {
+          options.MinimumRecordCount = minimumPartLength;
+          options.MaximumRecordCount = 2 * minimumPartLength;
+        })
         .ConfigureWriteAheadLogOptions(options => options.EnableSyncJob = false);
     const int count = 600_000;
     using (var tree = AnySize(factory.CreateTransactional()))
@@ -376,11 +381,23 @@ public sealed class MvccIngestTests
       Ingest(tree, Enumerable.Range(-1000, 1000), 1);
       Ingest(tree, Enumerable.Range(0, count), 2);
       var storage = tree.Maintenance.ZoneTree.Maintenance;
-      Assert.That(storage.DiskSegment.Length, Is.EqualTo(count + 1000));
-      Assert.That(storage.DiskSegment.GetPartCount(), Is.GreaterThanOrEqualTo(Math.Min(3, Environment.ProcessorCount + 1)));
+      var segment = storage.DiskSegment;
+      Assert.That(segment.Length, Is.EqualTo(count + 1000));
+      var partCount = segment.GetPartCount();
+      Assert.That(partCount, Is.GreaterThanOrEqualTo(3));
+      // Parts written from the run hold more than MinimumRecordCount records, so a later merge
+      // reuses them; the first part also holds the 1,000 older keys.
+      var partIds = new HashSet<long>();
+      for (var i = 0; i < partCount; ++i)
+      {
+        var part = segment.GetPart(i);
+        partIds.Add(part.SegmentId);
+        if (i > 0)
+          Assert.That(part.Length, Is.GreaterThan(minimumPartLength), $"part {i}");
+      }
       Assert.That(Read(tree, 123_456), Is.EqualTo(123_458));
       Assert.That(Read(tree, -1), Is.EqualTo(0));
-      // A merge of newer writes into the parts.
+      // A merge of newer writes rewrites only the part they fall in.
       using (var tx = tree.BeginTransaction())
       {
         WriteRange(tx, 300_000, 10, 7);
@@ -389,6 +406,16 @@ public sealed class MvccIngestTests
       storage.MoveMutableSegmentForward();
       storage.StartMergeOperation()?.Join();
       Assert.That(Read(tree, 300_005), Is.EqualTo(300_012));
+      var merged = storage.DiskSegment;
+      var reused = 0;
+      for (var i = 0; i < merged.GetPartCount(); ++i)
+      {
+        if (partIds.Contains(merged.GetPart(i).SegmentId))
+          ++reused;
+      }
+      // It rewrites the part the writes fall in, the part the merge continues into, and the
+      // first part, which holds fewer than MinimumRecordCount records; it reuses the others.
+      Assert.That(reused, Is.GreaterThanOrEqualTo(partCount - 3), "parts the merge reused");
     }
     using var reopened = AnySize(factory.OpenTransactional());
     Assert.That(Read(reopened, count - 1), Is.EqualTo(count + 1));
