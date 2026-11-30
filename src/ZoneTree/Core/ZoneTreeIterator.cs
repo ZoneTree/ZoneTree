@@ -26,6 +26,12 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
 
   bool SingleIteratorHasCurrent;
 
+  /// <summary>
+  /// True until the single iterator yields its first record: only that record can
+  /// repeat the previous key, the one read before a refresh.
+  /// </summary>
+  bool SingleIteratorChecksPrev;
+
   readonly IsDeletedDelegate<TKey, TValue> IsDeleted;
 
   readonly IRefComparer<TKey> Comparer;
@@ -234,6 +240,7 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
         ? SeekableIterators[Heap.Min.SegmentIndex]
         : null;
     SingleIteratorHasCurrent = SingleIterator != null;
+    SingleIteratorChecksPrev = true;
   }
 
   bool NextSingleIterator()
@@ -254,8 +261,12 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
         HasPrev = true;
         continue;
       }
-      if (HasPrev && Comparer.Compare(in key, in PrevKey) == 0)
-        continue;
+      if (SingleIteratorChecksPrev)
+      {
+        SingleIteratorChecksPrev = false;
+        if (HasPrev && Comparer.Compare(in key, in PrevKey) == 0)
+          continue;
+      }
       PrevKey = key;
       HasPrev = true;
       CurrentKey = key;

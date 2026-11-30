@@ -81,8 +81,17 @@ internal abstract class MvccReader<TKey, TValue> : IReadTransaction<TKey, TValue
   internal void EndOperation() => Interlocked.Decrement(ref Operations);
 
   /// <summary>
-  /// Rejects new operations and waits for the running ones to end.
-  /// An operation must not stop the operations of its own transaction.
+  /// True while the transaction takes new operations. An iterator reads it after it
+  /// flagged its call, so the end of the transaction either sees the flag or the call
+  /// sees the end.
+  /// </summary>
+  internal bool AcceptsOperations =>
+      (Volatile.Read(ref Operations) & OperationsStopped) == 0 && IsActive;
+
+  /// <summary>
+  /// Rejects new operations and waits for the running ones to end, including the
+  /// running calls of the open iterators. An operation must not stop the operations
+  /// of its own transaction.
   /// </summary>
   protected void StopOperations()
   {
@@ -90,6 +99,20 @@ internal abstract class MvccReader<TKey, TValue> : IReadTransaction<TKey, TValue
     var wait = new SpinWait();
     while (Volatile.Read(ref Operations) != OperationsStopped)
       wait.SpinOnce();
+    // Iterators are created inside operations, so the list is complete. A running
+    // call may lock the bookkeeping to extend its read range: wait outside the lock.
+    MvccTransactionIterator<TKey, TValue>[] iterators;
+    lock (BookkeepingLock)
+    {
+      if (OpenIterators == null || OpenIterators.Count == 0)
+        return;
+      iterators = OpenIterators.ToArray();
+    }
+    foreach (var iterator in iterators)
+    {
+      while (iterator.IsInCall)
+        wait.SpinOnce();
+    }
   }
 
   internal bool IsVisible(long version) => Tree.IsVisible(version, this);
@@ -190,30 +213,30 @@ internal abstract class MvccReader<TKey, TValue> : IReadTransaction<TKey, TValue
       yield break;
     // The iterator stops at the far end of the range, so the range it
     // adds to the read set ends there too.
-    using var iterator = CreateIterator(reverse, null, true, reverse ? from : to);
-    iterator.Seek(reverse ? to : from);
+    using var iterator = CreateIterator(reverse, null);
+    iterator.Seek(reverse ? to : from, reverse ? from : to, true);
     while (iterator.Next())
       yield return iterator.Current;
   }
 
   public ITransactionIterator<TKey, TValue> CreateIterator(TransactionIteratorOptions options = null)
   {
-    return CreateIterator(false, options, false, default);
+    return CreateIterator(false, options);
   }
 
   public ITransactionIterator<TKey, TValue> CreateReverseIterator(TransactionIteratorOptions options = null)
   {
-    return CreateIterator(true, options, false, default);
+    return CreateIterator(true, options);
   }
 
   MvccTransactionIterator<TKey, TValue> CreateIterator(
-      bool reverse, TransactionIteratorOptions options, bool hasBound, TKey bound)
+      bool reverse, TransactionIteratorOptions options)
   {
     BeginOperation();
     try
     {
       var iterator = new MvccTransactionIterator<TKey, TValue>(
-          this, Tree, Comparer, reverse, options, hasBound, bound);
+          this, Tree, Comparer, reverse, options);
       lock (BookkeepingLock)
         (OpenIterators ??= new()).Add(iterator);
       return iterator;
