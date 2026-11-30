@@ -366,6 +366,8 @@ public sealed class ClusterSchemaTests
     using var cluster = Factory.CreateInProcess(Options());
     using var maintainer = cluster.CreateMaintainer();
     maintainer.MaximumReadOnlySegmentCount = 7;
+    maintainer.MinimumBottomSegmentsToMerge = 3;
+    maintainer.BottomSegmentsSizeRatio = 1.5;
     var cache = await cluster.Schema.CreateColumnAsync(new RawColumnDefinition<int, int>("cache"));
     for (var key = 0; key < 100; ++key)
       cache.Upsert(key, key);
@@ -373,6 +375,9 @@ public sealed class ClusterSchemaTests
     maintainer.WaitForBackgroundThreads();
     Assert.That(cluster.GetRawColumnMaintenance<int, int>("cache").InMemoryRecordCount, Is.Zero);
     Assert.That(maintainer.MaximumReadOnlySegmentCount, Is.EqualTo(7));
+    Assert.That(maintainer.MinimumBottomSegmentsToMerge, Is.EqualTo(3));
+    Assert.That(maintainer.BottomSegmentsSizeRatio, Is.EqualTo(1.5));
+    maintainer.MergeAllBottomSegments();
   }
 
   sealed class ReversedStringSerializer : ISerializer<string>
