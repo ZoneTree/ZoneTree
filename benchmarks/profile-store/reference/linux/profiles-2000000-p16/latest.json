@@ -1,0 +1,465 @@
+[
+  {
+    "Engine": "ZoneTree",
+    "Durability": "AsyncPrivate WAL default; MutableSegmentMaxItemCount=250000; SparseArrayStepSize=16; KeyCacheSize=1024; ValueCacheSize=8192; IteratorPrefetchSize=16; BlockCacheLifetime=1 minutes; application-managed secondary indexes; background maintainers enabled.",
+    "StartedAtUtc": "2026-11-25T20:43:35.6667040Z",
+    "Workload": {
+      "Profiles": 2000000,
+      "Parallelism": 16,
+      "ReadCount": 2000000,
+      "EmailReadCount": 2000000,
+      "QueryCount": 500000,
+      "UpdateCount": 2000000,
+      "PostReadCount": 2000000,
+      "PostEmailReadCount": 2000000,
+      "PostQueryCount": 500000,
+      "QueryLimit": 50,
+      "Seed": 570123434,
+      "TimeoutSeconds": 1200000
+    },
+    "EngineSettings": {
+      "MutableSegmentMaxItemCount": "250000",
+      "SparseArrayStepSize": "16",
+      "KeyCacheSize": "1024",
+      "ValueCacheSize": "8192",
+      "IteratorPrefetchSize": "16",
+      "BlockCacheLifetime": "1 minutes",
+      "BottomMergePolicy": "Full bottom merge when bottom segment count exceeds 1",
+      "ReadStabilization": "Settle before read/query phases"
+    },
+    "Completed": true,
+    "Status": "Completed",
+    "Phases": [
+      {
+        "Name": "insert profiles",
+        "Operations": 2000000,
+        "ElapsedMs": 1660.0118,
+        "OperationsPerSecond": 1204810.7127913188,
+        "Checksum": "2B78272BB2987534"
+      },
+      {
+        "Name": "read by user id",
+        "Operations": 2000000,
+        "ElapsedMs": 239.0633,
+        "OperationsPerSecond": 8365985.075919223,
+        "Checksum": "18FD8FACB4EB5B65"
+      },
+      {
+        "Name": "lookup by email",
+        "Operations": 2000000,
+        "ElapsedMs": 398.3479,
+        "OperationsPerSecond": 5020736.898575341,
+        "Checksum": "0C2CB81D0A7184CA"
+      },
+      {
+        "Name": "scan country/status index",
+        "Operations": 500000,
+        "ElapsedMs": 237.1858,
+        "OperationsPerSecond": 2108051.999740288,
+        "Checksum": "54FC0396ADDBA50C"
+      },
+      {
+        "Name": "query country/status",
+        "Operations": 500000,
+        "ElapsedMs": 1001.8118,
+        "OperationsPerSecond": 499095.7383412733,
+        "Checksum": "7BF226FD0368CEF1"
+      },
+      {
+        "Name": "scan created-at index",
+        "Operations": 500000,
+        "ElapsedMs": 322.0665,
+        "OperationsPerSecond": 1552474.4113405151,
+        "Checksum": "B1370B4F83D94D56"
+      },
+      {
+        "Name": "query created-at range",
+        "Operations": 500000,
+        "ElapsedMs": 1352.3501,
+        "OperationsPerSecond": 369726.74457597925,
+        "Checksum": "68342B1529FE49D8"
+      },
+      {
+        "Name": "scan top reputation index",
+        "Operations": 500000,
+        "ElapsedMs": 163.8854,
+        "OperationsPerSecond": 3050912.405864098,
+        "Checksum": "51197A6A5F249705"
+      },
+      {
+        "Name": "query top reputation",
+        "Operations": 500000,
+        "ElapsedMs": 828.7453,
+        "OperationsPerSecond": 603321.6719298438,
+        "Checksum": "149050C9EF2101A5"
+      },
+      {
+        "Name": "update profiles",
+        "Operations": 2000000,
+        "ElapsedMs": 1931.1443,
+        "OperationsPerSecond": 1035655.3883622265,
+        "Checksum": "AF1D0CFF51ABC807"
+      },
+      {
+        "Name": "post-update read by user id",
+        "Operations": 2000000,
+        "ElapsedMs": 200.8073,
+        "OperationsPerSecond": 9959797.278286198,
+        "Checksum": "BF327DDD07F65CA5"
+      },
+      {
+        "Name": "post-update lookup by email",
+        "Operations": 2000000,
+        "ElapsedMs": 371.3539,
+        "OperationsPerSecond": 5385698.117079153,
+        "Checksum": "3240F8217F297852"
+      },
+      {
+        "Name": "post-update scan country/status index",
+        "Operations": 500000,
+        "ElapsedMs": 212.7584,
+        "OperationsPerSecond": 2350083.474965031,
+        "Checksum": "06B0B6C71184C367"
+      },
+      {
+        "Name": "post-update query country/status",
+        "Operations": 500000,
+        "ElapsedMs": 1011.2873,
+        "OperationsPerSecond": 494419.34057710407,
+        "Checksum": "AA479A8D3825AD81"
+      },
+      {
+        "Name": "post-update scan top reputation index",
+        "Operations": 500000,
+        "ElapsedMs": 165.7833,
+        "OperationsPerSecond": 3015985.325421801,
+        "Checksum": "B5DDC196C9A394E5"
+      },
+      {
+        "Name": "post-update query top reputation",
+        "Operations": 500000,
+        "ElapsedMs": 848.1219,
+        "OperationsPerSecond": 589537.8954369649,
+        "Checksum": "9EAD54AC35AC1B85"
+      }
+    ],
+    "RunElapsedMs": 15014.4509,
+    "PreReadStabilizeMs": 1905.4057,
+    "PostUpdateStabilizeMs": 1762.3286,
+    "SettleMs": 2.3832,
+    "StorageSizeBytes": 149412590,
+    "ReopenMs": 133.4987,
+    "VerifyMs": 11.071,
+    "VerifyChecksum": "A7EB98FFC773884D",
+    "PeakProcessWorkingSetBytes": 4335136768,
+    "Environment": "* OS: Ubuntu 26.10\n* Architecture: X64\n* .NET: 11.0.0\n* CPU: Intel(R) Core(TM) Ultra 7 265KF\n* Logical processors: 20\n* Total available memory: 61.4 GB\n* Initial process working set: 229.7 MB\n* Benchmark version: 1.0.0.0\n* ZoneTree version: 2.2.0.0\n* Microsoft.Data.Sqlite version: 10.0.0\n* SQLite runtime version: 3.50.3\n* SQLitePCLRaw.core version: 2.1.11\n* SQLitePCLRaw.lib.e_sqlite3 version: 3.50.3\n* RocksDbSharp version: 6.2.2\n* RocksDbNative version: 6.2.2\n* MySqlConnector version: 2.6.2",
+    "InterruptedPhase": null
+  },
+  {
+    "Engine": "RocksDB",
+    "Durability": "WAL enabled; five separate RocksDB instances; no WriteBatch across indexes; compression=Zstd; write_buffer_size=1024 MB per database; max_write_buffer_number=4.",
+    "StartedAtUtc": "2026-11-25T20:43:51.3516929Z",
+    "Workload": {
+      "Profiles": 2000000,
+      "Parallelism": 16,
+      "ReadCount": 2000000,
+      "EmailReadCount": 2000000,
+      "QueryCount": 500000,
+      "UpdateCount": 2000000,
+      "PostReadCount": 2000000,
+      "PostEmailReadCount": 2000000,
+      "PostQueryCount": 500000,
+      "QueryLimit": 50,
+      "Seed": 570123434,
+      "TimeoutSeconds": 1200000
+    },
+    "EngineSettings": {
+      "Databases": "profiles,email-index,country-status-index,created-at-index,reputation-index",
+      "Compression": "Zstd",
+      "WriteBufferMb": "1024",
+      "MaxWriteBufferNumber": "4",
+      "WriteSync": "false",
+      "ReadStabilization": "Compact before read/query phases"
+    },
+    "Completed": true,
+    "Status": "Completed",
+    "Phases": [
+      {
+        "Name": "insert profiles",
+        "Operations": 2000000,
+        "ElapsedMs": 6272.6711,
+        "OperationsPerSecond": 318843.4349762097,
+        "Checksum": "2B78272BB2987534"
+      },
+      {
+        "Name": "read by user id",
+        "Operations": 2000000,
+        "ElapsedMs": 752.9177,
+        "OperationsPerSecond": 2656332.8236273364,
+        "Checksum": "18FD8FACB4EB5B65"
+      },
+      {
+        "Name": "lookup by email",
+        "Operations": 2000000,
+        "ElapsedMs": 1478.5578,
+        "OperationsPerSecond": 1352669.4729147553,
+        "Checksum": "0C2CB81D0A7184CA"
+      },
+      {
+        "Name": "scan country/status index",
+        "Operations": 500000,
+        "ElapsedMs": 403.8407,
+        "OperationsPerSecond": 1238111.958502449,
+        "Checksum": "54FC0396ADDBA50C"
+      },
+      {
+        "Name": "query country/status",
+        "Operations": 500000,
+        "ElapsedMs": 3361.2198,
+        "OperationsPerSecond": 148755.52024297844,
+        "Checksum": "7BF226FD0368CEF1"
+      },
+      {
+        "Name": "scan created-at index",
+        "Operations": 500000,
+        "ElapsedMs": 592.9742,
+        "OperationsPerSecond": 843207.0063082003,
+        "Checksum": "B1370B4F83D94D56"
+      },
+      {
+        "Name": "query created-at range",
+        "Operations": 500000,
+        "ElapsedMs": 3880.3151,
+        "OperationsPerSecond": 128855.51485238918,
+        "Checksum": "68342B1529FE49D8"
+      },
+      {
+        "Name": "scan top reputation index",
+        "Operations": 500000,
+        "ElapsedMs": 340.4203,
+        "OperationsPerSecond": 1468772.5731984843,
+        "Checksum": "51197A6A5F249705"
+      },
+      {
+        "Name": "query top reputation",
+        "Operations": 500000,
+        "ElapsedMs": 3468.4248,
+        "OperationsPerSecond": 144157.65911949423,
+        "Checksum": "149050C9EF2101A5"
+      },
+      {
+        "Name": "update profiles",
+        "Operations": 2000000,
+        "ElapsedMs": 9556.4312,
+        "OperationsPerSecond": 209283.14745780829,
+        "Checksum": "AF1D0CFF51ABC807"
+      },
+      {
+        "Name": "post-update read by user id",
+        "Operations": 2000000,
+        "ElapsedMs": 777.8161,
+        "OperationsPerSecond": 2571301.8797116694,
+        "Checksum": "BF327DDD07F65CA5"
+      },
+      {
+        "Name": "post-update lookup by email",
+        "Operations": 2000000,
+        "ElapsedMs": 1482.7907,
+        "OperationsPerSecond": 1348808.027997478,
+        "Checksum": "3240F8217F297852"
+      },
+      {
+        "Name": "post-update scan country/status index",
+        "Operations": 500000,
+        "ElapsedMs": 385.5775,
+        "OperationsPerSecond": 1296756.1644546166,
+        "Checksum": "06B0B6C71184C367"
+      },
+      {
+        "Name": "post-update query country/status",
+        "Operations": 500000,
+        "ElapsedMs": 3306.6059,
+        "OperationsPerSecond": 151212.4562531023,
+        "Checksum": "AA479A8D3825AD81"
+      },
+      {
+        "Name": "post-update scan top reputation index",
+        "Operations": 500000,
+        "ElapsedMs": 324.5791,
+        "OperationsPerSecond": 1540456.5481880996,
+        "Checksum": "B5DDC196C9A394E5"
+      },
+      {
+        "Name": "post-update query top reputation",
+        "Operations": 500000,
+        "ElapsedMs": 3335.5783,
+        "OperationsPerSecond": 149899.04449252473,
+        "Checksum": "9EAD54AC35AC1B85"
+      }
+    ],
+    "RunElapsedMs": 46362.0618,
+    "PreReadStabilizeMs": 2058.8192,
+    "PostUpdateStabilizeMs": 3798.1239,
+    "SettleMs": 0.7538,
+    "StorageSizeBytes": 653498201,
+    "ReopenMs": 84.616,
+    "VerifyMs": 372.2962,
+    "VerifyChecksum": "A7EB98FFC773884D",
+    "PeakProcessWorkingSetBytes": 1289383936,
+    "Environment": "* OS: Ubuntu 26.10\n* Architecture: X64\n* .NET: 11.0.0\n* CPU: Intel(R) Core(TM) Ultra 7 265KF\n* Logical processors: 20\n* Total available memory: 61.4 GB\n* Initial process working set: 230.0 MB\n* Benchmark version: 1.0.0.0\n* ZoneTree version: 2.2.0.0\n* Microsoft.Data.Sqlite version: 10.0.0\n* SQLite runtime version: 3.50.3\n* SQLitePCLRaw.core version: 2.1.11\n* SQLitePCLRaw.lib.e_sqlite3 version: 3.50.3\n* RocksDbSharp version: 6.2.2\n* RocksDbNative version: 6.2.2\n* MySqlConnector version: 2.6.2",
+    "InterruptedPhase": null
+  },
+  {
+    "Engine": "SQLite",
+    "Durability": "WAL journal mode; synchronous=NORMAL; cache=1024 MB; mmap=1024 MB; native SQL indexes; single-row writes use autocommit.",
+    "StartedAtUtc": "2026-11-25T20:44:38.2787655Z",
+    "Workload": {
+      "Profiles": 2000000,
+      "Parallelism": 16,
+      "ReadCount": 2000000,
+      "EmailReadCount": 2000000,
+      "QueryCount": 500000,
+      "UpdateCount": 2000000,
+      "PostReadCount": 2000000,
+      "PostEmailReadCount": 2000000,
+      "PostQueryCount": 500000,
+      "QueryLimit": 50,
+      "Seed": 570123434,
+      "TimeoutSeconds": 1200000
+    },
+    "EngineSettings": {
+      "JournalMode": "WAL",
+      "Synchronous": "NORMAL",
+      "CacheMb": "1024",
+      "MmapMb": "1024",
+      "TempStore": "MEMORY"
+    },
+    "Completed": true,
+    "Status": "Completed",
+    "Phases": [
+      {
+        "Name": "insert profiles",
+        "Operations": 2000000,
+        "ElapsedMs": 92612.0756,
+        "OperationsPerSecond": 21595.455960172865,
+        "Checksum": "2B78272BB2987534"
+      },
+      {
+        "Name": "read by user id",
+        "Operations": 2000000,
+        "ElapsedMs": 1821.9632,
+        "OperationsPerSecond": 1097717.0120669836,
+        "Checksum": "18FD8FACB4EB5B65"
+      },
+      {
+        "Name": "lookup by email",
+        "Operations": 2000000,
+        "ElapsedMs": 3180.336,
+        "OperationsPerSecond": 628864.3715632563,
+        "Checksum": "0C2CB81D0A7184CA"
+      },
+      {
+        "Name": "scan country/status index",
+        "Operations": 500000,
+        "ElapsedMs": 7834.025,
+        "OperationsPerSecond": 63824.15169724376,
+        "Checksum": "54FC0396ADDBA50C"
+      },
+      {
+        "Name": "query country/status",
+        "Operations": 500000,
+        "ElapsedMs": 19613.2153,
+        "OperationsPerSecond": 25493.015415988422,
+        "Checksum": "7BF226FD0368CEF1"
+      },
+      {
+        "Name": "scan created-at index",
+        "Operations": 500000,
+        "ElapsedMs": 7608.9588,
+        "OperationsPerSecond": 65712.01305492678,
+        "Checksum": "B1370B4F83D94D56"
+      },
+      {
+        "Name": "query created-at range",
+        "Operations": 500000,
+        "ElapsedMs": 19620.097,
+        "OperationsPerSecond": 25484.07380452808,
+        "Checksum": "68342B1529FE49D8"
+      },
+      {
+        "Name": "scan top reputation index",
+        "Operations": 500000,
+        "ElapsedMs": 5557.2038,
+        "OperationsPerSecond": 89973.30635957602,
+        "Checksum": "51197A6A5F249705"
+      },
+      {
+        "Name": "query top reputation",
+        "Operations": 500000,
+        "ElapsedMs": 17294.3419,
+        "OperationsPerSecond": 28911.189734256383,
+        "Checksum": "149050C9EF2101A5"
+      },
+      {
+        "Name": "update profiles",
+        "Operations": 2000000,
+        "ElapsedMs": 429517.3555,
+        "OperationsPerSecond": 4656.389257360288,
+        "Checksum": "AF1D0CFF51ABC807"
+      },
+      {
+        "Name": "post-update read by user id",
+        "Operations": 2000000,
+        "ElapsedMs": 1786.2213,
+        "OperationsPerSecond": 1119682.090903294,
+        "Checksum": "BF327DDD07F65CA5"
+      },
+      {
+        "Name": "post-update lookup by email",
+        "Operations": 2000000,
+        "ElapsedMs": 2494.8016,
+        "OperationsPerSecond": 801666.9541978808,
+        "Checksum": "3240F8217F297852"
+      },
+      {
+        "Name": "post-update scan country/status index",
+        "Operations": 500000,
+        "ElapsedMs": 7662.3638,
+        "OperationsPerSecond": 65254.01469452547,
+        "Checksum": "06B0B6C71184C367"
+      },
+      {
+        "Name": "post-update query country/status",
+        "Operations": 500000,
+        "ElapsedMs": 19496.0857,
+        "OperationsPerSecond": 25646.17368295627,
+        "Checksum": "AA479A8D3825AD81"
+      },
+      {
+        "Name": "post-update scan top reputation index",
+        "Operations": 500000,
+        "ElapsedMs": 5797.9153,
+        "OperationsPerSecond": 86237.89312686234,
+        "Checksum": "B5DDC196C9A394E5"
+      },
+      {
+        "Name": "post-update query top reputation",
+        "Operations": 500000,
+        "ElapsedMs": 18249.2739,
+        "OperationsPerSecond": 27398.350352996786,
+        "Checksum": "9EAD54AC35AC1B85"
+      }
+    ],
+    "RunElapsedMs": 662637.9408,
+    "PreReadStabilizeMs": null,
+    "PostUpdateStabilizeMs": null,
+    "SettleMs": 2311.3034,
+    "StorageSizeBytes": 678510592,
+    "ReopenMs": 0.8602,
+    "VerifyMs": 13.9562,
+    "VerifyChecksum": "A7EB98FFC773884D",
+    "PeakProcessWorkingSetBytes": 10726981632,
+    "Environment": "* OS: Ubuntu 26.10\n* Architecture: X64\n* .NET: 11.0.0\n* CPU: Intel(R) Core(TM) Ultra 7 265KF\n* Logical processors: 20\n* Total available memory: 61.4 GB\n* Initial process working set: 224.9 MB\n* Benchmark version: 1.0.0.0\n* ZoneTree version: 2.2.0.0\n* Microsoft.Data.Sqlite version: 10.0.0\n* SQLite runtime version: 3.50.3\n* SQLitePCLRaw.core version: 2.1.11\n* SQLitePCLRaw.lib.e_sqlite3 version: 3.50.3\n* RocksDbSharp version: 6.2.2\n* RocksDbNative version: 6.2.2\n* MySqlConnector version: 2.6.2",
+    "InterruptedPhase": null
+  }
+]
