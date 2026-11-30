@@ -75,6 +75,30 @@ public sealed class MaterializedEntryCache<TKey, TValue>
         : Volatile.Read(ref block.MaterializedEntries) as MaterializedEntryCache<TKey, TValue>;
   }
 
+  /// <summary>
+  /// Returns the cache a read of <paramref name="count"/> records uses. A batch reads through
+  /// <see cref="GetOrCreate(SingleBlockPin, int, int)"/>. A single record, such as one of the
+  /// first reads after a seek, only uses an existing cache: it copies its record from there
+  /// instead of deserializing it, and creates no cache, as it would add no entries to it.
+  /// </summary>
+  /// <param name="pin">The pin of the read, which holds the block it read.</param>
+  /// <param name="maximumChunkCount">The most chunks a block's cache may hold. Zero disables the cache.</param>
+  /// <param name="recordSize">The size in bytes of one record in the block.</param>
+  /// <param name="count">The number of records the read reads.</param>
+  public static MaterializedEntryCache<TKey, TValue> GetForRead(
+      SingleBlockPin pin,
+      int maximumChunkCount,
+      int recordSize,
+      int count)
+  {
+    if (count > 1)
+      return GetOrCreate(pin, maximumChunkCount, recordSize);
+    var block = pin?.Device;
+    return block == null || maximumChunkCount <= 0
+        ? null
+        : Volatile.Read(ref block.MaterializedEntries) as MaterializedEntryCache<TKey, TValue>;
+  }
+
   public bool TryCopy(
       long startIndex,
       int count,

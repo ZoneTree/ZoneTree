@@ -35,6 +35,34 @@ public interface ITransactionIterator<TKey, TValue> : IDisposable
   bool Next();
 
   /// <summary>
+  /// Reads the next records into the spans, as consecutive <see cref="Next()"/> calls
+  /// would, and returns their number: up to the length of the shorter span, and fewer
+  /// at the end of the records. The iterator is then where the last of those
+  /// <see cref="Next()"/> calls leaves it: at the last record read, or at the end.
+  /// </summary>
+  /// <remarks>
+  /// An iterator of a transactional tree reads the records in one call, which costs
+  /// less per record than <see cref="Next()"/> and the reads of the current record.
+  /// The records are those of a <see cref="Next()"/> loop without other operations
+  /// of the transaction in between.
+  /// </remarks>
+  /// <param name="keys">The keys read.</param>
+  /// <param name="values">The values read, at the indexes of their keys.</param>
+  /// <returns>The number of records read.</returns>
+  int Read(Span<TKey> keys, Span<TValue> values)
+  {
+    var count = Math.Min(keys.Length, values.Length);
+    var read = 0;
+    while (read < count && Next())
+    {
+      keys[read] = CurrentKey;
+      values[read] = CurrentValue;
+      ++read;
+    }
+    return read;
+  }
+
+  /// <summary>
   /// Positions the iterator before the first key that is greater than or equal to
   /// the given key, or less than or equal to it for a reverse iterator.
   /// Call <see cref="Next()"/> to read it.

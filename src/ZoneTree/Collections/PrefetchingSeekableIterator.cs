@@ -91,6 +91,26 @@ public sealed class PrefetchingSeekableIterator<TKey, TValue> : ISeekableIterato
     value = values[index];
   }
 
+  /// <summary>
+  /// Reads the current record into the buffer if it is not there, and returns the buffer:
+  /// the index of the current record in it, and the number of buffered records from the
+  /// current one on in the direction of the iteration. Forward, they are the records at
+  /// the index and after it; in reverse, the records at the index and before it.
+  /// </summary>
+  /// <remarks>
+  /// The buffer holds until the iterator reads past it. A caller that reads records from
+  /// it moves past them with <see cref="Skip(long)"/>.
+  /// </remarks>
+  public int PeekBuffer(bool isReverse, out TKey[] bufferKeys, out TValue[] bufferValues, out int index)
+  {
+    EnsureHasCurrent();
+    EnsureBufferContainsPosition();
+    bufferKeys = keys;
+    bufferValues = values;
+    index = (int)(position - bufferStart);
+    return isReverse ? index + 1 : bufferLength - index;
+  }
+
   public bool IsBeginningOfAPart => IndexedReader.IsBeginningOfAPart(position);
 
   public bool IsEndOfAPart => IndexedReader.IsEndOfAPart(position);

@@ -34,7 +34,7 @@ public sealed class MvccIteratorCallTests
     }
   }
 
-  static ITransactionalZoneTree<int, int> CreateTree(GateComparer comparer)
+  static ITransactionalZoneTree<int, int> CreateTree(GateComparer comparer, bool merged = false)
   {
     var tree = new ZoneTreeFactory<int, int>(new InMemoryFileStreamProvider())
         .SetDataDirectory("mvcc-iterator-calls")
@@ -45,6 +45,12 @@ public sealed class MvccIteratorCallTests
     for (var i = 1; i <= 10; ++i)
       tx.Upsert(i, i * 10);
     tx.Commit();
+    if (merged)
+    {
+      // The iterators read the runs of a single disk segment.
+      tree.Maintenance.ZoneTree.Maintenance.MoveMutableSegmentForward();
+      tree.Maintenance.ZoneTree.Maintenance.StartMergeOperation()?.Join();
+    }
     return tree;
   }
 
@@ -91,10 +97,59 @@ public sealed class MvccIteratorCallTests
   }
 
   [Test]
-  public void ThreadsShareTheIteratorsOfOneTransaction([Values] bool readOnly)
+  public void EndingATransactionWaitsForARunningBatchRead(
+      [Values("read-only", "rollback", "commit")] string end,
+      [Values] bool merged)
   {
     var comparer = new GateComparer();
-    using var tree = CreateTree(comparer);
+    using var tree = CreateTree(comparer, merged);
+    var tx = end == "read-only"
+        ? (IReadTransaction<int, int>)tree.BeginReadOnlyTransaction()
+        : tree.BeginTransaction(TransactionIsolationLevel.Serializable);
+    var iterator = tx.CreateIterator();
+    var keys = new int[4];
+    var values = new int[4];
+    Assert.That(iterator.Read(keys.AsSpan(0, 2), values.AsSpan(0, 2)), Is.EqualTo(2));
+    // The next batch compares the key 5 with the key before it, in the middle of the batch.
+    comparer.ArmedKey = 5;
+    var call = Task.Run(() => iterator.Read(keys, values));
+    Assert.That(comparer.Entered.Wait(TimeSpan.FromSeconds(10)), Is.True);
+    var ending = Task.Run(() =>
+    {
+      if (end == "rollback")
+        ((ITransaction<int, int>)tx).Rollback();
+      else if (end == "commit")
+        ((ITransaction<int, int>)tx).Commit();
+      else
+        tx.Dispose();
+    });
+    Assert.That(ending.Wait(200), Is.False, "the end waits for the running batch");
+    comparer.Released.Set();
+    Assert.That(call.Wait(TimeSpan.FromSeconds(10)), Is.True);
+    Assert.That(call.Result, Is.EqualTo(4));
+    Assert.That(keys, Is.EqualTo(new[] { 3, 4, 5, 6 }));
+    Assert.That(values, Is.EqualTo(new[] { 30, 40, 50, 60 }));
+    Assert.That(ending.Wait(TimeSpan.FromSeconds(10)), Is.True);
+    // A batch after the end reports it.
+    if (end == "read-only")
+      Assert.Throws<ObjectDisposedException>(() => iterator.Read(keys, values));
+    else if (end == "rollback")
+      Assert.Throws<TransactionAbortedException>(() => iterator.Read(keys, values));
+    else
+      Assert.Throws<TransactionAlreadyCommittedException>(() => iterator.Read(keys, values));
+    iterator.Dispose();
+    tx.Dispose();
+    Assert.That(tree.Maintenance.ActiveTransactionCount, Is.Zero);
+  }
+
+  [Test]
+  public void ThreadsShareTheIteratorsOfOneTransaction(
+      [Values] bool readOnly,
+      [Values] bool batched,
+      [Values] bool merged)
+  {
+    var comparer = new GateComparer();
+    using var tree = CreateTree(comparer, merged);
     var tx = readOnly
         ? (IReadTransaction<int, int>)tree.BeginReadOnlyTransaction()
         : tree.BeginTransaction(TransactionIsolationLevel.Serializable);
@@ -111,10 +166,29 @@ public sealed class MvccIteratorCallTests
         {
           iterator.SeekFirst();
           var count = 0;
-          while (iterator.Next())
+          if (batched)
           {
-            Assert.That(iterator.CurrentValue, Is.EqualTo(iterator.CurrentKey * 10));
-            ++count;
+            var keys = new int[3];
+            var values = new int[3];
+            int read;
+            do
+            {
+              read = iterator.Read(keys, values);
+              for (var i = 0; i < read; ++i)
+              {
+                Assert.That(keys[i], Is.EqualTo(count + 1));
+                Assert.That(values[i], Is.EqualTo(keys[i] * 10));
+                ++count;
+              }
+            } while (read == keys.Length);
+          }
+          else
+          {
+            while (iterator.Next())
+            {
+              Assert.That(iterator.CurrentValue, Is.EqualTo(iterator.CurrentKey * 10));
+              ++count;
+            }
           }
           Assert.That(count, Is.EqualTo(10));
           if (ending.IsSet)

@@ -83,10 +83,11 @@ internal abstract class MvccReader<TKey, TValue> : IReadTransaction<TKey, TValue
   /// <summary>
   /// True while the transaction takes new operations. An iterator reads it after it
   /// flagged its call, so the end of the transaction either sees the flag or the call
-  /// sees the end.
+  /// sees the end. Every end stops the operations before it releases anything, and
+  /// waits for the running calls, so the stop flag alone answers.
   /// </summary>
   internal bool AcceptsOperations =>
-      (Volatile.Read(ref Operations) & OperationsStopped) == 0 && IsActive;
+      (Volatile.Read(ref Operations) & OperationsStopped) == 0;
 
   /// <summary>
   /// Rejects new operations and waits for the running ones to end, including the
