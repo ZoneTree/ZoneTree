@@ -91,56 +91,60 @@ public sealed class MutableSegment<TKey, TValue> : IMutableSegment<TKey, TValue>
         Options.BPlusTreeLeafSize);
 
     MarkValueDeleted = options.MarkValueDeleted;
-    if (collectGarbage)
-    {
-      // If there isn't any disk segment and readonly segment,
-      // it is safe to hard delete the soft deleted values.
-      LoadLogEntriesWithGarbageCollection(keys, values);
-    }
-    else
-    {
-      LoadLogEntries(keys, values);
-    }
+    // If there isn't any disk segment and readonly segment,
+    // it is safe to hard delete the soft deleted values.
+    LoadLogEntries(keys, values, collectGarbage ? options.IsDeleted : null);
     // set op index after loading entries.
     BPlusTree.SetNextOpIndex(nextOpIndex);
   }
 
-  void LoadLogEntries(IReadOnlyList<TKey> keys, IReadOnlyList<TValue> values)
+  /// <summary>
+  /// Builds the tree from the log entries, which are in operation index order: each key gets the
+  /// value of its last entry. The entries are sorted by key, and the tree is built from the bottom up,
+  /// rather than searched and split for each entry.
+  /// </summary>
+  /// <remarks>
+  /// The Bloom filter gets each key the tree holds. Adding a key twice sets the same bits, so it is
+  /// the filter that adding the key of every entry, as writes do, would give.
+  /// </remarks>
+  /// <param name="keys">The keys in operation index order.</param>
+  /// <param name="values">The values in operation index order.</param>
+  /// <param name="isDeleted">Leaves out a key whose last entry deleted it. Null keeps every key.</param>
+  void LoadLogEntries(
+      IReadOnlyList<TKey> keys,
+      IReadOnlyList<TValue> values,
+      IsDeletedDelegate<TKey, TValue> isDeleted)
   {
-    var len = keys.Count;
-    for (var i = 0; i < len; ++i)
-    {
-      var key = keys[i];
-      var value = values[i];
-      // TODO: Search if we can create faster construction
-      // of mutable segment from log entries.
-      AddToBloomFilter(in key);
-      BPlusTree.Upsert(in key, in value, out var _);
-    }
+    if (keys.Count == 0)
+      return;
+    var count = LastWriteSorter<TKey, TValue>.Sort(
+        keys, values, Comparer, isDeleted, out var sortedKeys, out var sortedValues);
+    AddToBloomFilter(sortedKeys, count);
+    BPlusTree.BuildFromSorted(sortedKeys, sortedValues, count, false);
   }
 
-  void LoadLogEntriesWithGarbageCollection(
-      IReadOnlyList<TKey> keys,
-      IReadOnlyList<TValue> values)
+  /// <summary>
+  /// Adds the keys to the Bloom filter, on several threads when they are many.
+  /// The filter takes concurrent adds, and the hasher serves concurrent writes.
+  /// </summary>
+  void AddToBloomFilter(TKey[] keys, int count)
   {
-    var distinctKeys =
-        new BPlusTree<TKey, byte>(Options.Comparer, Collections.BPlusTreeLockMode.NoLock);
-
-    var isDeleted = Options.IsDeleted;
-    for (var i = keys.Count - 1; i >= 0; --i)
+    if (BloomFilter == null)
+      return;
+    const int MinimumKeysPerTask = 1 << 15;
+    var taskCount = Math.Clamp(count / MinimumKeysPerTask, 1, Environment.ProcessorCount);
+    if (taskCount == 1)
     {
-      var key = keys[i];
-      if (distinctKeys.ContainsKey(in key))
-        continue;
-      var value = values[i];
-      distinctKeys.Upsert(in key, 1, out _);
-      if (isDeleted(in key, in value))
-      {
-        continue;
-      }
-      AddToBloomFilter(in key);
-      BPlusTree.Upsert(in key, in value, out var _);
+      for (var i = 0; i < count; ++i)
+        AddToBloomFilter(in keys[i]);
+      return;
     }
+    Parallel.For(0, taskCount, task =>
+    {
+      var end = (int)((long)count * (task + 1) / taskCount);
+      for (var i = (int)((long)count * task / taskCount); i < end; ++i)
+        AddToBloomFilter(in keys[i]);
+    });
   }
 
   public bool ContainsKey(in TKey key, ref KeyHashProvider<TKey> keyHashProvider)
