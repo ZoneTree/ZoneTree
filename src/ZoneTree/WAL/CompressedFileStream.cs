@@ -134,6 +134,18 @@ public sealed unsafe partial class CompressedFileStream : Stream, IDisposable
   // block ended this file's recoverable prefix.
   internal bool RecoveryTruncated { get; private set; }
 
+  /// <summary>
+  /// Whether the tail held a valid sync checkpoint when this stream opened, so a disk sync
+  /// of this file completed before.
+  /// </summary>
+  internal bool HasRecoveredCheckpoint { get; }
+
+  /// <summary>
+  /// Runs before each sync checkpoint is written, under this stream's locks. A shared journal
+  /// syncs the directory there, so a checkpoint also tells that the file's name is on disk.
+  /// </summary>
+  internal Action BeforeCheckpoint { get; set; }
+
   public override bool CanRead => FileStream.CanRead;
 
   public override bool CanSeek => FileStream.CanRead;
@@ -210,6 +222,7 @@ public sealed unsafe partial class CompressedFileStream : Stream, IDisposable
         WriteMetadata();
       }
       var hasCheckpoint = LoadSyncCheckpoint();
+      HasRecoveredCheckpoint = hasCheckpoint;
       RecoverMainFileAndTail();
       TailHasDurableData = TailBlock.Length > 0;
       InitializeRecoveredState(hasCheckpoint);

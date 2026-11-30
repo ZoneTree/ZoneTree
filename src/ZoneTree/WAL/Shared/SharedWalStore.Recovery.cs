@@ -15,6 +15,8 @@ internal sealed partial class SharedWalStore<TKey, TValue>
     var expectedId = FirstChunkId;
     var stopped = false;
     var deletedSuffix = false;
+    // Every chunk exists before this loop, so a directory sync in it covers all their names.
+    var namesSynced = false;
     foreach (var entry in paths)
     {
       if (stopped)
@@ -28,21 +30,30 @@ internal sealed partial class SharedWalStore<TKey, TValue>
       var chunk = new Chunk
       {
         Id = entry.Id, Path = entry.Path,
-        BaseSequence = WrittenSequence, LastSequence = WrittenSequence,
-        Stream = OpenChunk(entry.Path)
+        BaseSequence = WrittenSequence, LastSequence = WrittenSequence
       };
+      chunk.Stream = OpenChunk(chunk);
+      // Each checkpoint follows a directory sync that covered the chunk's name.
+      chunk.NameSynced = namesSynced || chunk.Stream.HasRecoveredCheckpoint;
+      var wasNameSynced = chunk.NameSynced;
       Chunks.Add(chunk);
       ReadChunk(chunk, true);
       stopped = !chunk.Sealed || chunk.Stream.RecoveryTruncated;
       if (!stopped)
         CloseRecoveredChunk(chunk);
+      // A checkpoint that the repair or sync above wrote synced the directory first.
+      namesSynced |= chunk.NameSynced && !wasNameSynced;
       ++expectedId;
       Current = chunk;
     }
     // Future rotation can reuse these chunk names. Persist the deletion first
     // so an abandoned suffix cannot reappear after another power loss.
     if (deletedSuffix)
+    {
       Files.SyncDirectory(DirectoryPath);
+      foreach (var chunk in Chunks)
+        chunk.NameSynced = true;
+    }
     if (Current == null)
       Current = CreateChunk(FirstChunkId, WrittenSequence);
     Current.Stream?.Seek(0, SeekOrigin.End);
@@ -196,7 +207,7 @@ internal sealed partial class SharedWalStore<TKey, TValue>
     WrittenSequence = BaseSequence;
     foreach (var chunk in Chunks)
     {
-      chunk.Stream ??= OpenChunk(chunk.Path);
+      chunk.Stream ??= OpenChunk(chunk);
       chunk.Sealed = false;
       chunk.References.Clear();
       ReadChunk(chunk, false);

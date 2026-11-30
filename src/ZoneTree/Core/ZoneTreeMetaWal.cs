@@ -171,6 +171,29 @@ public sealed class ZoneTreeMetaWal<TKey, TValue> : IDisposable
     AppendRecord(record);
   }
 
+  /// <summary>
+  /// Tells whether the metadata file holds everything: the meta WAL has no records and no
+  /// metadata save waits for its directory sync. False after this WAL is disposed.
+  /// </summary>
+  internal bool IsMetadataComplete
+  {
+    get
+    {
+      lock (SyncRoot)
+        return Device != null && PendingMetadataSave == null && Device.Length == 0;
+    }
+  }
+
+  /// <summary>Tells whether this WAL is disposed.</summary>
+  internal bool IsDisposed
+  {
+    get
+    {
+      lock (SyncRoot)
+        return Device == null;
+    }
+  }
+
   public void ClearContent()
   {
     Device.ClearContent();

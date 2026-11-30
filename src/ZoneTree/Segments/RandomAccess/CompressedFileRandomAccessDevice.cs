@@ -58,6 +58,11 @@ public sealed class CompressedFileRandomAccessDevice : IRandomAccessDevice
 
   byte[] CompressionBuffer;
 
+  // Set while the file holds changes of this device that are not synced to the disk. Closing syncs only then: a
+  // read-only device, or one whose writes a seal synced, has nothing to sync, and a disk sync still flushes the
+  // device's cache.
+  bool HasUnsyncedChanges;
+
   public string FilePath { get; }
 
   public long SegmentId { get; }
@@ -193,6 +198,7 @@ public sealed class CompressedFileRandomAccessDevice : IRandomAccessDevice
 
   void WriteMetadata()
   {
+    HasUnsyncedChanges = true;
     FileStream.Position = 0;
     BinaryWriter.Write(BlockSize);
     BinaryWriter.Write((byte)CompressionMethod);
@@ -253,6 +259,7 @@ public sealed class CompressedFileRandomAccessDevice : IRandomAccessDevice
     CompressedBlockPositions.Add(offset);
     CompressedBlockLengths.Add(compressedBytes.Length);
     DecompressedBlockLengths.Add(writeBlock.Length);
+    HasUnsyncedChanges = true;
     FileStream.Write(compressedBytes.Span);
     // Avoid forcing every compression block to stable storage. A compressed
     // device is not valid or publishable until SealDevice writes its terminal
@@ -395,7 +402,11 @@ public sealed class CompressedFileRandomAccessDevice : IRandomAccessDevice
     CompressionBuffer = null;
     if (FileStream == null)
       return;
-    FileStream.Flush(true);
+    if (HasUnsyncedChanges)
+    {
+      FileStream.Flush(true);
+      HasUnsyncedChanges = false;
+    }
     FileStream.Dispose();
     FileStream = null;
     if (Writable)
@@ -414,6 +425,7 @@ public sealed class CompressedFileRandomAccessDevice : IRandomAccessDevice
   public void ClearContent()
   {
     // first 4 bytes hold the block size.
+    HasUnsyncedChanges = true;
     FileStream.SetLength(MetadataSize);
     FileStream.Seek(MetadataSize, SeekOrigin.Begin);
 
@@ -446,6 +458,7 @@ public sealed class CompressedFileRandomAccessDevice : IRandomAccessDevice
   {
     var offset = CompressedBlockPositions.LastOrDefault(MetadataSize);
     offset += CompressedBlockLengths.LastOrDefault();
+    HasUnsyncedChanges = true;
     FileStream.SetLength(offset);
     FileStream.Position = offset;
     var positions = CompressedBlockPositions;
@@ -462,6 +475,7 @@ public sealed class CompressedFileRandomAccessDevice : IRandomAccessDevice
     bw.Write(positions.Count);
     bw.Write(offset);
     FileStream.Flush(true);
+    HasUnsyncedChanges = false;
   }
 
   (List<long> positions,
