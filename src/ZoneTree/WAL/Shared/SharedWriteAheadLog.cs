@@ -42,6 +42,12 @@ public sealed class SharedWriteAheadLog<TKey, TValue> : IWriteAheadLog<TKey, TVa
     Store.Append(SegmentId, key, value, opIndex);
   }
 
+  public void AppendBatch(ReadOnlySpan<TKey> keys, ReadOnlySpan<TValue> values, ReadOnlySpan<long> opIndexes)
+  {
+    if (Closed || Frozen) throw new WriteAheadLogClosedException(Store.DirectoryPath);
+    Store.AppendBatch(SegmentId, keys, values, opIndexes);
+  }
+
   public Task SyncAsync()
   {
     lock (LifecycleLock)

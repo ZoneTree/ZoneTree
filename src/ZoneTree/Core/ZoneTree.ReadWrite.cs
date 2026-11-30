@@ -206,6 +206,39 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
     }
   }
 
+  /// <summary>
+  /// The most pairs <see cref="UpsertMany"/> hands a memory segment at once. It bounds the memory
+  /// of a batch's WAL records and how far a batch can exceed the segment's maximum item count.
+  /// </summary>
+  const int MaximumSegmentBatch = 1024;
+
+  public void UpsertMany(ReadOnlySpan<TKey> keys, ReadOnlySpan<TValue> values)
+  {
+    if (keys.Length != values.Length)
+      throw new ArgumentException("The keys and values differ in length.");
+    if (IsReadOnly)
+      throw new ZoneTreeIsReadOnlyException();
+    while (keys.Length > 0)
+    {
+      var count = Math.Min(keys.Length, MaximumSegmentBatch);
+      var mutableSegment = MutableSegment;
+      var written = mutableSegment.UpsertMany(keys[..count], values[..count], out var status);
+      keys = keys[written..];
+      values = values[written..];
+      if (written == count)
+        continue;
+      switch (status)
+      {
+        case AddOrUpdateResult.RETRY_SEGMENT_IS_FROZEN:
+          Thread.Yield();
+          continue;
+        case AddOrUpdateResult.RETRY_SEGMENT_IS_FULL:
+          MoveMutableSegmentForward(mutableSegment);
+          continue;
+      }
+    }
+  }
+
   public long Upsert(in TKey key, GetValueDelegate<TKey, TValue> valueGetter)
   {
     if (IsReadOnly)

@@ -71,6 +71,39 @@ public interface ITransaction<TKey, TValue> : IReadTransaction<TKey, TValue>
   void Delete(in TKey key);
 
   /// <summary>
+  /// Writes the values of the keys in order, as consecutive <see cref="Upsert"/> calls would,
+  /// at a lower cost per key. If a transaction committed or prepared a write to any of the keys
+  /// after this one's snapshot, none of them is stored and <see cref="HasConflict"/> becomes true.
+  /// </summary>
+  /// <remarks>
+  /// The storage tree takes the writes in batches: its write ahead log appends a batch at once,
+  /// and its memory segment writes consecutive keys of one leaf under one lock, so sorted keys
+  /// write faster. Calls can run concurrently, like single writes.
+  /// </remarks>
+  /// <param name="keys">The keys.</param>
+  /// <param name="values">The values, one for each key.</param>
+  void UpsertMany(ReadOnlySpan<TKey> keys, ReadOnlySpan<TValue> values)
+  {
+    if (keys.Length != values.Length)
+      throw new ArgumentException("The keys and values differ in length.");
+    for (var i = 0; i < keys.Length; ++i)
+      Upsert(in keys[i], in values[i]);
+  }
+
+  /// <summary>
+  /// Deletes the keys in order, as consecutive <see cref="Delete"/> calls would, at a lower cost
+  /// per key, like <see cref="UpsertMany"/>. If a transaction committed or prepared a write to any
+  /// of the keys after this one's snapshot, none of the deletes is stored and
+  /// <see cref="HasConflict"/> becomes true.
+  /// </summary>
+  /// <param name="keys">The keys.</param>
+  void DeleteMany(ReadOnlySpan<TKey> keys)
+  {
+    for (var i = 0; i < keys.Length; ++i)
+      Delete(in keys[i]);
+  }
+
+  /// <summary>
   /// Commits the transaction. The commit becomes durable with the next write ahead log sync.
   /// </summary>
   /// <remarks>

@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using ZoneTree.Comparers;
 using ZoneTree.Exceptions;
@@ -27,7 +29,14 @@ internal sealed class MvccTransaction<TKey, TValue> :
   KeyList<TKey> ReadKeys;
 
   /// <summary>
-  /// True once the transaction status record is stored. Guarded by the bookkeeping lock.
+  /// Guards the written keys and <see cref="IsStatusStored"/>. Writes take it instead of the
+  /// bookkeeping lock, so reads that track keys or ranges do not wait for writes, such as
+  /// for a write that compacts a large list of written keys.
+  /// </summary>
+  readonly Lock WriteSetLock = new();
+
+  /// <summary>
+  /// True once the transaction status record is stored. Guarded by <see cref="WriteSetLock"/>.
   /// </summary>
   bool IsStatusStored;
 
@@ -176,7 +185,7 @@ internal sealed class MvccTransaction<TKey, TValue> :
       }
       try
       {
-        lock (BookkeepingLock)
+        lock (WriteSetLock)
         {
           if (WrittenKeys == null)
           {
@@ -206,6 +215,96 @@ internal sealed class MvccTransaction<TKey, TValue> :
     // The storage tree can keep a write in memory that its WAL never recorded,
     // so the transaction must not commit it. The rollback waits for the running
     // operations, so this one ends first.
+    Rollback();
+    ExceptionDispatchInfo.Throw(failure);
+  }
+
+  public void UpsertMany(ReadOnlySpan<TKey> keys, ReadOnlySpan<TValue> values)
+  {
+    if (keys.Length != values.Length)
+      throw new ArgumentException("The keys and values differ in length.");
+    WriteMany(keys, values, false);
+  }
+
+  public void DeleteMany(ReadOnlySpan<TKey> keys)
+  {
+    WriteMany(keys, default, true);
+  }
+
+  /// <summary>
+  /// Writes the keys like <see cref="Write"/> writes one: values, or deletions. A conflict of any key
+  /// stores none of them, since the transaction cannot commit anyway.
+  /// </summary>
+  /// <remarks>
+  /// The keys are added to the written keys under one acquisition of the lock, after the status record
+  /// on the first write, and then stored in one batch. So the WAL holds the status record before any
+  /// of the versions, as it does for single writes, and the commit, which waits for the running
+  /// operations, appends its record after every version of the batches.
+  /// </remarks>
+  void WriteMany(ReadOnlySpan<TKey> keys, ReadOnlySpan<TValue> values, bool delete)
+  {
+    BeginOperation();
+    Exception failure = null;
+    VersionedKey<TKey>[] versionedKeys = null;
+    VersionedValue<TValue>[] versionedValues = null;
+    var count = keys.Length;
+    try
+    {
+      if (hasConflict || count == 0)
+        return;
+      for (var i = 0; i < count; ++i)
+      {
+        if (Tree.HasCommitAfter(in keys[i], SnapshotTimestamp))
+        {
+          hasConflict = true;
+          return;
+        }
+      }
+      versionedKeys = ArrayPool<VersionedKey<TKey>>.Shared.Rent(count);
+      versionedValues = ArrayPool<VersionedValue<TValue>>.Shared.Rent(count);
+      for (var i = 0; i < count; ++i)
+      {
+        versionedKeys[i] = VersionedKey<TKey>.Data(in keys[i], TransactionId);
+        versionedValues[i] = delete ? VersionedValue<TValue>.Tombstone : VersionedValue<TValue>.FromValue(in values[i]);
+      }
+      try
+      {
+        lock (WriteSetLock)
+        {
+          if (WrittenKeys == null)
+          {
+            WrittenKeys = new KeyList<TKey>(Tree.KeyComparer);
+            Tree.OnFirstWrite(this);
+            IsStatusStored = true;
+          }
+          // A version without its status record would look committed after a crash.
+          else if (!IsStatusStored)
+            throw new TransactionAbortedException(TransactionId);
+          for (var i = 0; i < count; ++i)
+            WrittenKeys.Add(keys[i]);
+        }
+        Tree.Storage.UpsertMany(versionedKeys.AsSpan(0, count), versionedValues.AsSpan(0, count));
+      }
+      catch (Exception e)
+      {
+        HasFailedWrite = true;
+        failure = e;
+      }
+    }
+    finally
+    {
+      EndOperation();
+      if (versionedKeys != null)
+      {
+        ArrayPool<VersionedKey<TKey>>.Shared.Return(versionedKeys,
+            RuntimeHelpers.IsReferenceOrContainsReferences<VersionedKey<TKey>>());
+        ArrayPool<VersionedValue<TValue>>.Shared.Return(versionedValues,
+            RuntimeHelpers.IsReferenceOrContainsReferences<VersionedValue<TValue>>());
+      }
+    }
+    if (failure == null)
+      return;
+    // As for a single write, the storage tree can keep versions its WAL never recorded.
     Rollback();
     ExceptionDispatchInfo.Throw(failure);
   }

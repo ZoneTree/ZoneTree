@@ -73,6 +73,38 @@ internal readonly record struct SharedWalRecord(
   }
 
   /// <summary>
+  /// The most bytes a data record of the entry takes, which <see cref="SerializeUnsequencedData"/> needs.
+  /// </summary>
+  internal static int GetMaxDataSize<TKey, TValue>(
+      ISerializer<TKey> keySerializer, ISerializer<TValue> valueSerializer, in TKey key, in TValue value)
+      => checked(MinimumSize + keySerializer.GetMaxByteCount(in key) + valueSerializer.GetMaxByteCount(in value));
+
+  /// <summary>
+  /// Serializes a data record of the entry into the destination, all but its sequence and checksum, and returns
+  /// its length. <see cref="SetSequence"/> fills them in once the journal orders the record, so the serialization
+  /// runs before the journal's locks and only the sequence and the checksum run under them.
+  /// </summary>
+  internal static int SerializeUnsequencedData<TKey, TValue>(
+      ISerializer<TKey> keySerializer, ISerializer<TValue> valueSerializer, in TKey key, in TValue value,
+      long segmentId, long opIndex, Span<byte> destination)
+  {
+    var keyLength = keySerializer.Serialize(in key, destination[HeaderSize..]);
+    var valueLength = valueSerializer.Serialize(in value, destination[(HeaderSize + keyLength)..]);
+    WriteHeader(destination, SharedWalRecordKind.Data, 0, segmentId, opIndex, keyLength, valueLength);
+    return MinimumSize + keyLength + valueLength;
+  }
+
+  /// <summary>
+  /// Writes the sequence of a record that <see cref="SerializeUnsequencedData"/> serialized, and its checksum,
+  /// which covers the sequence. The record is then the one <see cref="SerializeData"/> serializes.
+  /// </summary>
+  internal static void SetSequence(Span<byte> record, long sequence)
+  {
+    BinaryPrimitives.WriteInt64LittleEndian(record[8..], sequence);
+    WriteChecksum(record);
+  }
+
+  /// <summary>
   /// Writes the bytes of a whole record in one write.
   /// </summary>
   internal static void WriteRecord(CompressedFileStream stream, ReadOnlySpan<byte> record)

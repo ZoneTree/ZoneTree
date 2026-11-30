@@ -20,6 +20,33 @@ public interface IMutableSegment<TKey, TValue> : IReadOnlySegment<TKey, TValue>
 
   AddOrUpdateResult Delete(in TKey key, out long opIndex);
 
+  /// <summary>
+  /// Upserts the keys in order, as consecutive <see cref="Upsert(in TKey, in TValue, out long)"/>
+  /// calls would, until the segment stops taking writes.
+  /// </summary>
+  /// <param name="keys">The keys.</param>
+  /// <param name="values">The values, one for each key.</param>
+  /// <param name="status">
+  /// Why the segment wrote fewer keys than given:
+  /// <see cref="AddOrUpdateResult.RETRY_SEGMENT_IS_FROZEN"/> or
+  /// <see cref="AddOrUpdateResult.RETRY_SEGMENT_IS_FULL"/>.
+  /// </param>
+  /// <returns>The number of keys written, a prefix of the keys.</returns>
+  int UpsertMany(ReadOnlySpan<TKey> keys, ReadOnlySpan<TValue> values, out AddOrUpdateResult status)
+  {
+    for (var i = 0; i < keys.Length; ++i)
+    {
+      var result = Upsert(in keys[i], in values[i], out _);
+      if (result is AddOrUpdateResult.RETRY_SEGMENT_IS_FROZEN or AddOrUpdateResult.RETRY_SEGMENT_IS_FULL)
+      {
+        status = result;
+        return i;
+      }
+    }
+    status = AddOrUpdateResult.ADDED;
+    return keys.Length;
+  }
+
   void Freeze();
 
   /// <summary>
