@@ -89,8 +89,8 @@ internal sealed partial class SharedWalStore<TKey, TValue> : ISharedWalStore, ID
     internal long ReplacementStart;
     internal long ReplacementEnd;
     internal long PendingStart;
-    internal List<SharedWalRecord> Records = new();
-    internal List<SharedWalRecord> Pending;
+    internal SharedWalRecordList Records = new();
+    internal SharedWalRecordList Pending;
   }
 
   internal SharedWalStore(IZoneTreeLogger logger, IFileStreamProvider files, string directory,

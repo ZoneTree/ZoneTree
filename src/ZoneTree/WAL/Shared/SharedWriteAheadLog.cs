@@ -63,14 +63,18 @@ public sealed class SharedWriteAheadLog<TKey, TValue> : IWriteAheadLog<TKey, TVa
     var values = new List<TValue>(records.Count);
     var indexes = new List<long>(records.Count);
     var result = new WriteAheadLogReadLogEntriesResult<TKey, TValue> { Success = true, MaximumOpIndex = maximum };
-    for (var i = 0; i < records.Count; ++i)
+    var i = 0;
+    var isSorted = true;
+    foreach (var record in records)
+    {
       try
       {
-        var key = Keys.Deserialize(records[i].Key);
-        var value = Values.Deserialize(records[i].Value);
+        var key = Keys.Deserialize(record.Key);
+        var value = Values.Deserialize(record.Value);
         keys.Add(key);
         values.Add(value);
-        indexes.Add(records[i].OpIndex);
+        isSorted &= indexes.Count == 0 || indexes[^1] <= record.OpIndex;
+        indexes.Add(record.OpIndex);
       }
       catch (Exception e)
       {
@@ -78,7 +82,10 @@ public sealed class SharedWriteAheadLog<TKey, TValue> : IWriteAheadLog<TKey, TVa
         result.Exceptions.Add(i, new InvalidDataException("Cannot deserialize a shared WAL record.", e));
         if (stopReadOnException || stopReadOnChecksumFailure) break;
       }
-    if (sortByOpIndexes)
+      ++i;
+    }
+    // Records usually follow their op index order already, and the sort is stable.
+    if (sortByOpIndexes && !isSorted)
     {
       var order = Enumerable.Range(0, keys.Count).ToArray();
       TimSort<int>.Sort(order, new WriteAheadLogEntryReader.LogEntryReaderComparer(indexes));
