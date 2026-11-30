@@ -203,6 +203,7 @@ public sealed unsafe partial class CompressedFileStream
         break;
       }
     }
+    ValidatedMainLength = position;
     _length += TailBlock.Length;
     CurrentBlock = TailBlock;
     CurrentBlockPosition = TailBlock.Length;

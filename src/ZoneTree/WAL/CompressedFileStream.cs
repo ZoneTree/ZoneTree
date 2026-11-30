@@ -67,6 +67,12 @@ public sealed unsafe partial class CompressedFileStream : Stream, IDisposable
 
   volatile int CurrentBlockPosition;
 
+  // The end of the main file prefix whose blocks the recovery in the constructor validated.
+  // A read of a block in it skips the checksum, so a replay after opening hashes each block once.
+  // Only truncations change the bytes of the prefix, and they shorten it. Every later block is
+  // validated when it is read.
+  long ValidatedMainLength;
+
   byte[] CompressedReadBuffer;
 
   byte[] DecompressedReadBuffer;
