@@ -59,6 +59,54 @@ public interface ITransaction<TKey, TValue> : IReadTransaction<TKey, TValue>
   bool TryGetForUpdate(in TKey key, out TValue value);
 
   /// <summary>
+  /// Writes the value of the key unless the transaction sees a value for it: an insert if absent
+  /// in one call, with the protection of <see cref="TryGetForUpdate"/> followed by <see cref="Upsert"/>.
+  /// </summary>
+  /// <remarks>
+  /// A key that has a value is protected like <see cref="TryGetForUpdate"/> protects it. A key that has
+  /// none is written like <see cref="Upsert"/> writes it, and the write protects it: a transaction that
+  /// committed or prepared a write to it after this one's snapshot sets <see cref="HasConflict"/>, and the
+  /// commit fails. So it costs one operation, and the key is kept once, among the written keys.
+  /// </remarks>
+  /// <param name="key">The key.</param>
+  /// <param name="value">The value to write when the key has none.</param>
+  /// <param name="existingValue">The value the transaction sees, when it sees one.</param>
+  /// <returns>true if the key had no value and the value was written, or not stored because of a
+  /// conflict; false if the key has a value.</returns>
+  bool TryAdd(in TKey key, in TValue value, out TValue existingValue)
+  {
+    if (TryGetForUpdate(in key, out existingValue))
+      return false;
+    Upsert(in key, in value);
+    return true;
+  }
+
+  /// <summary>
+  /// Gets the value of the key for an insert if absent whose write the caller makes itself, such as in a
+  /// later <see cref="UpsertMany"/> batch. A key that has a value is protected like
+  /// <see cref="TryGetForUpdate"/> protects it. A key that has none is protected by the caller's write of
+  /// it, which follows before the commit, as <see cref="TryAdd"/> protects it.
+  /// </summary>
+  /// <remarks>
+  /// A key read as absent and then not written is not protected, so its absence must decide nothing but
+  /// that write: the decisions that depend on a value are protected.
+  /// </remarks>
+  bool TryGetForInsert(in TKey key, out TValue value) => TryGetForUpdate(in key, out value);
+
+  /// <summary>
+  /// Protects the keys of an inclusive range like <see cref="TryGetForUpdate"/> protects a key, at every
+  /// isolation level: the commit of a transaction that writes fails if another transaction committed or
+  /// prepared a write to a key in the range after this transaction's snapshot.
+  /// </summary>
+  /// <remarks>
+  /// It reads nothing. Use it when the range is read elsewhere at this transaction's snapshot, such as by
+  /// read-only transactions with the same snapshot timestamp that scan its parts on several threads.
+  /// </remarks>
+  /// <param name="from">The lowest key of the range.</param>
+  /// <param name="to">The highest key of the range.</param>
+  void ProtectRange(in TKey from, in TKey to);
+
+  /// <summary>
   /// Writes the value of the key. If a transaction committed or prepared a write to
   /// the key after this one's snapshot, the write is not stored and <see cref="HasConflict"/> becomes true.
   /// </summary>

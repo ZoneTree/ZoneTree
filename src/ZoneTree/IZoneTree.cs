@@ -170,6 +170,22 @@ public interface IZoneTree<TKey, TValue> : IDisposable
   long ForceDelete(in TKey key);
 
   /// <summary>
+  /// Deletes the keys regardless of existence, in order, as consecutive
+  /// <see cref="ForceDelete(in TKey)"/> calls would.
+  /// </summary>
+  /// <remarks>
+  /// It costs less per key than single deletes, as <see cref="UpsertMany"/> does: the write ahead log
+  /// appends the deletions in batches, and the memory segment writes consecutive keys of one leaf under
+  /// one lock, so sorted keys delete faster. A crash keeps a prefix of them, as for single deletes.
+  /// </remarks>
+  /// <param name="keys">The keys to delete.</param>
+  void ForceDeleteMany(ReadOnlySpan<TKey> keys)
+  {
+    for (var i = 0; i < keys.Length; ++i)
+      ForceDelete(in keys[i]);
+  }
+
+  /// <summary>
   /// Locks the key until the returned scope is disposed.
   /// </summary>
   /// <remarks>

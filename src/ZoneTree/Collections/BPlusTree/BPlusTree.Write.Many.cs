@@ -1,6 +1,7 @@
 using ZoneTree.Comparers;
 using ZoneTree.Core;
 using ZoneTree.Exceptions;
+using ZoneTree.Options;
 
 namespace ZoneTree.Collections;
 
@@ -143,19 +144,8 @@ public sealed partial class BPlusTree<TKey, TValue>
     var added = 0;
     try
     {
-      // The run ends before a key out of the range, and where the leaf could be full.
       var start = position;
-      var room = leaf.Keys.Length - leaf.Length;
-      var end = start + 1;
-      try
-      {
-        while (end < keys.Length && end - start < room && range.Contains(Comparer, in keys[end]))
-          ++end;
-      }
-      catch (Exception)
-      {
-        // The run ends before the key, whose own write reports the failure of the comparer.
-      }
+      var end = RunEnd(leaf, in range, keys, start);
       // The run's ids are taken at once when the provider can.
       var provider = OpIndexProvider as IncrementalIdProvider;
       var firstOpIndex = provider?.NextIds(end - start) ?? 0;
@@ -171,6 +161,103 @@ public sealed partial class BPlusTree<TKey, TValue>
           leaf.Insert(index, in key, in values[i]);
           ++added;
         }
+        position = i + 1;
+      }
+    }
+    finally
+    {
+      if (added > 0)
+        Interlocked.Add(ref _length, added);
+      leaf.WriteUnlock();
+    }
+  }
+
+  /// <summary>
+  /// The end of the run of keys from the start that the locked leaf takes: the run ends before a key out of
+  /// the leaf's range, and where the leaf could be full.
+  /// </summary>
+  int RunEnd(LeafNode leaf, in LeafRange range, ReadOnlySpan<TKey> keys, int start)
+  {
+    var room = leaf.Keys.Length - leaf.Length;
+    var end = start + 1;
+    try
+    {
+      while (end < keys.Length && end - start < room && range.Contains(Comparer, in keys[end]))
+        ++end;
+    }
+    catch (Exception)
+    {
+      // The run ends before the key, whose own write reports the failure of the comparer.
+    }
+    return end;
+  }
+
+  /// <summary>
+  /// Marks the keys from the position on deleted, in order, as <see cref="AddOrUpdate"/> would one by one with
+  /// the marker as both its adder and its updater: a stored value is marked, and a missing key is added with a
+  /// marked default value. Stores the values written and their operation indexes. The position advances like
+  /// <see cref="UpsertMany"/>'s, and consecutive keys of one leaf are written under one acquisition of its lock.
+  /// </summary>
+  /// <param name="keys">The keys to delete.</param>
+  /// <param name="values">Receives the value written for each key.</param>
+  /// <param name="opIndexes">Receives the operation index of each write.</param>
+  /// <param name="position">The first key to write; on return, the key after the last written.</param>
+  /// <param name="markDeleted">Marks a value deleted.</param>
+  public void DeleteMany(ReadOnlySpan<TKey> keys, Span<TValue> values, Span<long> opIndexes, ref int position,
+      MarkValueDeletedDelegate<TValue> markDeleted)
+  {
+    if (keys.Length > values.Length || keys.Length > opIndexes.Length)
+      throw new ArgumentException("The keys, values and operation indexes differ in length.");
+    if (IsReadOnly)
+      throw new BPlusTreeIsReadOnlyException();
+    while (position < keys.Length)
+    {
+      LeafRange range = default;
+      var leaf = HasNodeLocks ? TryLockLeafWithRange(in keys[position], out range) : null;
+      if (leaf == null)
+      {
+        TValue written = default;
+        AddOrUpdate(in keys[position],
+            (ref TValue x) => { markDeleted(ref x); written = x; },
+            (ref TValue x) => { markDeleted(ref x); written = x; },
+            out opIndexes[position]);
+        values[position] = written;
+        ++position;
+        continue;
+      }
+      DeleteRun(leaf, in range, keys, values, opIndexes, ref position, markDeleted);
+    }
+  }
+
+  /// <summary>
+  /// Marks the keys from the position deleted in the locked leaf, like <see cref="UpsertRun"/> writes them,
+  /// and unlocks it. A stored value is marked in a copy, since readers do not lock the leaf.
+  /// </summary>
+  void DeleteRun(LeafNode leaf, in LeafRange range, ReadOnlySpan<TKey> keys, Span<TValue> values,
+      Span<long> opIndexes, ref int position, MarkValueDeletedDelegate<TValue> markDeleted)
+  {
+    var added = 0;
+    try
+    {
+      var start = position;
+      var end = RunEnd(leaf, in range, keys, start);
+      var provider = OpIndexProvider as IncrementalIdProvider;
+      var firstOpIndex = provider?.NextIds(end - start) ?? 0;
+      for (var i = start; i < end; ++i)
+      {
+        ref readonly var key = ref keys[i];
+        var found = leaf.TryGetPosition(Comparer, in key, out var index);
+        var value = found ? leaf.Values[index] : default;
+        markDeleted(ref value);
+        opIndexes[i] = provider == null ? OpIndexProvider.NextId() : firstOpIndex + (i - start);
+        if (found)
+          leaf.UpdateValue(index, in value);
+        else
+        {
+          leaf.Insert(index, in key, in value);
+          ++added;
+        }
+        values[i] = value;
         position = i + 1;
       }
     }

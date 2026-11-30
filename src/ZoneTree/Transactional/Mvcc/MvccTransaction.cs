@@ -172,51 +172,121 @@ internal sealed class MvccTransaction<TKey, TValue> :
   void Write(in TKey key, in VersionedValue<TValue> value)
   {
     BeginOperation();
-    Exception failure = null;
+    Exception failure;
     try
     {
-      // The commit of a conflicting transaction fails, so its writes are not stored.
-      if (hasConflict)
-        return;
-      if (Tree.HasCommitAfter(in key, SnapshotTimestamp))
-      {
-        hasConflict = true;
-        return;
-      }
-      try
-      {
-        lock (WriteSetLock)
-        {
-          if (WrittenKeys == null)
-          {
-            WrittenKeys = new KeyList<TKey>(Tree.KeyComparer);
-            Tree.OnFirstWrite(this);
-            IsStatusStored = true;
-          }
-          // A version without its status record would look committed after a crash.
-          else if (!IsStatusStored)
-            throw new TransactionAbortedException(TransactionId);
-          WrittenKeys.Add(key);
-        }
-        Tree.Storage.Upsert(VersionedKey<TKey>.Data(in key, TransactionId), in value);
-      }
-      catch (Exception e)
-      {
-        HasFailedWrite = true;
-        failure = e;
-      }
+      failure = WriteInOperation(in key, in value);
     }
     finally
     {
       EndOperation();
     }
-    if (failure == null)
-      return;
-    // The storage tree can keep a write in memory that its WAL never recorded,
-    // so the transaction must not commit it. The rollback waits for the running
-    // operations, so this one ends first.
+    if (failure != null)
+      RollbackAndThrow(failure);
+  }
+
+  /// <summary>
+  /// Stores a write inside a running operation, unless the transaction conflicts.
+  /// </summary>
+  /// <returns>The failure of the storage tree, after which the caller ends the
+  /// operation and calls <see cref="RollbackAndThrow"/>; null otherwise.</returns>
+  Exception WriteInOperation(in TKey key, in VersionedValue<TValue> value)
+  {
+    // The commit of a conflicting transaction fails, so its writes are not stored.
+    if (hasConflict)
+      return null;
+    if (Tree.HasCommitAfter(in key, SnapshotTimestamp))
+    {
+      hasConflict = true;
+      return null;
+    }
+    try
+    {
+      lock (WriteSetLock)
+      {
+        if (WrittenKeys == null)
+        {
+          WrittenKeys = new KeyList<TKey>(Tree.KeyComparer);
+          Tree.OnFirstWrite(this);
+          IsStatusStored = true;
+        }
+        // A version without its status record would look committed after a crash.
+        else if (!IsStatusStored)
+          throw new TransactionAbortedException(TransactionId);
+        WrittenKeys.Add(key);
+      }
+      Tree.Storage.Upsert(VersionedKey<TKey>.Data(in key, TransactionId), in value);
+      return null;
+    }
+    catch (Exception e)
+    {
+      HasFailedWrite = true;
+      return e;
+    }
+  }
+
+  /// <summary>
+  /// Rolls back after a failed write and throws its failure. The storage tree can keep a write in
+  /// memory that its WAL never recorded, so the transaction must not commit it. The rollback waits
+  /// for the running operations, so the caller ends its operation first.
+  /// </summary>
+  void RollbackAndThrow(Exception failure)
+  {
     Rollback();
     ExceptionDispatchInfo.Throw(failure);
+  }
+
+  public bool TryAdd(in TKey key, in TValue value, out TValue existingValue)
+  {
+    BeginOperation();
+    Exception failure;
+    try
+    {
+      if (ReadVisible(in key, out existingValue))
+      {
+        AddReadKey(in key);
+        return false;
+      }
+      // The write protects the absence the decision depends on, so the key joins only the written keys.
+      failure = WriteInOperation(in key, VersionedValue<TValue>.FromValue(in value));
+    }
+    finally
+    {
+      EndOperation();
+    }
+    if (failure != null)
+      RollbackAndThrow(failure);
+    return true;
+  }
+
+  public bool TryGetForInsert(in TKey key, out TValue value)
+  {
+    BeginOperation();
+    try
+    {
+      if (!ReadVisible(in key, out value))
+        return false;
+      AddReadKey(in key);
+      return true;
+    }
+    finally
+    {
+      EndOperation();
+    }
+  }
+
+  public void ProtectRange(in TKey from, in TKey to)
+  {
+    BeginOperation();
+    try
+    {
+      var index = -1;
+      PublishReadRange(ref index, new KeyRange<TKey> { Low = from, HasLow = true, High = to, HasHigh = true });
+    }
+    finally
+    {
+      EndOperation();
+    }
   }
 
   public void UpsertMany(ReadOnlySpan<TKey> keys, ReadOnlySpan<TValue> values)
@@ -352,7 +422,7 @@ internal sealed class MvccTransaction<TKey, TValue> :
     return WrittenKeys.ToDistinctArray();
   }
 
-  internal IEnumerable<TKey> WrittenKeysForRollback => WrittenKeys.Items;
+  internal List<TKey> WrittenKeysForRollback => WrittenKeys.Items;
 
   public void Commit()
   {

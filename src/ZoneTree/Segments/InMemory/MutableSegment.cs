@@ -286,6 +286,65 @@ public sealed class MutableSegment<TKey, TValue> : IMutableSegment<TKey, TValue>
     }
   }
 
+  /// <summary>
+  /// Deletes the keys, all of them unless the segment is frozen or full when the call begins,
+  /// like <see cref="UpsertMany"/> writes them: nearby keys under one leaf lock, and one WAL append for the batch.
+  /// </summary>
+  public int DeleteMany(ReadOnlySpan<TKey> keys, out AddOrUpdateResult status)
+  {
+    try
+    {
+      Interlocked.Increment(ref WritesInProgress);
+
+      if (IsFrozenFlag)
+      {
+        status = AddOrUpdateResult.RETRY_SEGMENT_IS_FROZEN;
+        return 0;
+      }
+
+      if (BPlusTree.Length >= MutableSegmentMaxItemCount)
+      {
+        status = AddOrUpdateResult.RETRY_SEGMENT_IS_FULL;
+        return 0;
+      }
+      var opIndexes = ArrayPool<long>.Shared.Rent(keys.Length);
+      var values = ArrayPool<TValue>.Shared.Rent(keys.Length);
+      try
+      {
+        var written = 0;
+        try
+        {
+          for (var i = 0; i < keys.Length; ++i)
+            AddToBloomFilter(in keys[i]);
+          BPlusTree.DeleteMany(keys, values, opIndexes, ref written, MarkValueDeleted);
+        }
+        catch
+        {
+          // As in UpsertMany, the WAL records the deletions the tree holds before one failed.
+          if (written > 0)
+          {
+            try { WriteAheadLog.AppendBatch(keys[..written], values.AsSpan(0, written), opIndexes.AsSpan(0, written)); }
+            catch { /* The WAL's failure is sticky, and its next write reports it. */ }
+          }
+          throw;
+        }
+        WriteAheadLog.AppendBatch(keys, values.AsSpan(0, keys.Length), opIndexes.AsSpan(0, keys.Length));
+      }
+      finally
+      {
+        ArrayPool<long>.Shared.Return(opIndexes);
+        ArrayPool<TValue>.Shared.Return(values,
+            System.Runtime.CompilerServices.RuntimeHelpers.IsReferenceOrContainsReferences<TValue>());
+      }
+      status = AddOrUpdateResult.ADDED;
+      return keys.Length;
+    }
+    finally
+    {
+      Interlocked.Decrement(ref WritesInProgress);
+    }
+  }
+
   public AddOrUpdateResult Delete(in TKey key, out long opIndex)
   {
     try

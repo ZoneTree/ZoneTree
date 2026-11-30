@@ -274,6 +274,30 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
     return true;
   }
 
+  public void ForceDeleteMany(ReadOnlySpan<TKey> keys)
+  {
+    if (IsReadOnly)
+      throw new ZoneTreeIsReadOnlyException();
+    while (keys.Length > 0)
+    {
+      var count = Math.Min(keys.Length, MaximumSegmentBatch);
+      var mutableSegment = MutableSegment;
+      var written = mutableSegment.DeleteMany(keys[..count], out var status);
+      keys = keys[written..];
+      if (written == count)
+        continue;
+      switch (status)
+      {
+        case AddOrUpdateResult.RETRY_SEGMENT_IS_FROZEN:
+          Thread.Yield();
+          continue;
+        case AddOrUpdateResult.RETRY_SEGMENT_IS_FULL:
+          MoveMutableSegmentForward(mutableSegment);
+          continue;
+      }
+    }
+  }
+
   public long ForceDelete(in TKey key)
   {
     if (IsReadOnly)
