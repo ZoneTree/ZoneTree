@@ -567,20 +567,22 @@ public sealed class MvccZoneTree<TKey, TValue> :
     var hasConflict = false;
     long commitTimestamp = 0;
     PendingCommit pending = null;
-    // What the commit wrote is read before the commit lock, which covers no I/O.
+    // What the commit wrote is read before the commit lock, which covers no I/O. Sorting
+    // the keys of a large commit takes a while, and the other commits need not wait for it.
+    // The operations stopped, so the keys no longer change.
     var replicator = CommitReplicator;
     object captured = null;
-    if (replicator != null)
+    TKey[] keys;
+    try
     {
-      try
-      {
-        captured = replicator.Capture(transaction.TransactionId, transaction.GetWrittenKeys());
-      }
-      catch
-      {
-        Rollback(transaction);
-        throw;
-      }
+      keys = transaction.GetWrittenKeys();
+      if (replicator != null)
+        captured = replicator.Capture(transaction.TransactionId, keys);
+    }
+    catch
+    {
+      Rollback(transaction);
+      throw;
     }
     lock (CommitLock)
     {
@@ -597,7 +599,6 @@ public sealed class MvccZoneTree<TKey, TValue> :
             transaction.ConflictsWith(ConflictIndex);
         if (!hasConflict)
         {
-          var keys = transaction.GetWrittenKeys();
           lock (StateLock)
             commitTimestamp = NextTimestamp();
           // Committers check conflicts under this lock, so none sees the keys before the

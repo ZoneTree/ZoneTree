@@ -106,4 +106,71 @@ public sealed class KeyListTests
         break;
     }
   }
+
+  [Test]
+  public void ALargeListSortsOnSeveralThreadsAndDeduplicates()
+  {
+    // Enough keys for several sorted runs that merge, with every key added twice.
+    var count = 5 * KeyList<int>.MinimumRunLength;
+    var input = Enumerable.Range(0, count).Select(i => i / 2).ToArray();
+    new Random(42).Shuffle(input);
+    var list = new KeyList<int>(Comparer<int>.Default);
+    foreach (var key in input)
+      list.Add(key);
+    Assert.That(list.ToDistinctArray(), Is.EqualTo(Enumerable.Range(0, count / 2)));
+    Assert.That(list.Items, Has.Count.LessThanOrEqualTo(count));
+  }
+
+  /// <summary>
+  /// Compares integers from several threads, and throws at a chosen comparison.
+  /// </summary>
+  sealed class CountingComparer : IComparer<int>
+  {
+    int Comparisons;
+
+    public int FailAt { get; set; } = int.MaxValue;
+
+    public int Count => Volatile.Read(ref Comparisons);
+
+    public void Reset() => Comparisons = 0;
+
+    public int Compare(int x, int y)
+    {
+      if (Interlocked.Increment(ref Comparisons) == FailAt)
+        throw new ArithmeticException("The comparer failed.");
+      return x.CompareTo(y);
+    }
+  }
+
+  [Test]
+  public void AFailedMergeOfALargeListKeepsEveryKey()
+  {
+    // The last compaction while adding leaves an unsorted suffix.
+    var count = 3 * KeyList<int>.MinimumRunLength + 5;
+    var input = Enumerable.Range(0, count).ToArray();
+    new Random(7).Shuffle(input);
+    KeyList<int> Fill(CountingComparer comparer)
+    {
+      var list = new KeyList<int>(comparer);
+      foreach (var key in input)
+        list.Add(key);
+      comparer.Reset();
+      return list;
+    }
+
+    // Comparisons run in parallel until the last merge, which runs alone and is
+    // followed only by the duplicate check. So this count fails in the last merge.
+    var counting = new CountingComparer();
+    var length = Fill(counting).Items.Count;
+    var list = Fill(counting);
+    list.ToDistinctArray();
+    var failing = new CountingComparer();
+    list = Fill(failing);
+    failing.FailAt = counting.Count - length;
+    var error = Assert.Throws<InvalidOperationException>(() => list.ToDistinctArray());
+    Assert.That(error.InnerException, Is.TypeOf<ArithmeticException>());
+    var items = list.Items.ToArray();
+    Array.Sort(items);
+    Assert.That(items, Is.EqualTo(Enumerable.Range(0, count)));
+  }
 }

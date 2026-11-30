@@ -16,7 +16,8 @@ internal abstract class MvccReader<TKey, TValue> : IReadTransaction<TKey, TValue
 
   /// <summary>
   /// Guards the bookkeeping of the transaction: its open iterators, and the keys and
-  /// ranges a writing transaction tracks. Storage reads and writes run outside of it.
+  /// ranges a writing transaction reads. Its written keys have a lock of their own.
+  /// Storage reads and writes run outside of both.
   /// </summary>
   protected readonly Lock BookkeepingLock = new();
 

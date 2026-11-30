@@ -1,3 +1,6 @@
+using System.Numerics;
+using System.Runtime.ExceptionServices;
+
 namespace ZoneTree.Transactional.Conflicts;
 
 /// <summary>
@@ -7,10 +10,18 @@ namespace ZoneTree.Transactional.Conflicts;
 /// </summary>
 /// <remarks>
 /// The keys are sorted in a copy. A sort can lose an element when the comparer throws,
-/// and a rollback reads the list to find every key the transaction wrote.
+/// and a rollback reads the list to find every key the transaction wrote. A large
+/// list is sorted on several threads, because its sort holds a commit or the writes
+/// of the transaction while it runs.
 /// </remarks>
 internal sealed class KeyList<TKey>
 {
+  /// <summary>
+  /// The fewest keys a thread sorts. A list of twice as many keys or more is sorted
+  /// on several threads.
+  /// </summary>
+  internal const int MinimumRunLength = 1 << 15;
+
   readonly IComparer<TKey> Comparer;
 
   List<TKey> Keys = new();
@@ -68,8 +79,7 @@ internal sealed class KeyList<TKey>
   /// </summary>
   TKey[] SortDistinct()
   {
-    var keys = Keys.ToArray();
-    Array.Sort(keys, Comparer);
+    var keys = Sort(Keys.ToArray());
     var length = Math.Min(keys.Length, 1);
     for (var i = 1; i < keys.Length; ++i)
     {
@@ -78,5 +88,72 @@ internal sealed class KeyList<TKey>
     }
     Array.Resize(ref keys, length);
     return keys;
+  }
+
+  /// <summary>
+  /// Sorts the keys, and returns them sorted: in the given array, or in a new one.
+  /// A large array is sorted in runs, one per thread, which then merge pairwise.
+  /// </summary>
+  TKey[] Sort(TKey[] keys)
+  {
+    var runCount = Math.Min(Environment.ProcessorCount, keys.Length / MinimumRunLength);
+    if (runCount < 2)
+    {
+      Array.Sort(keys, Comparer);
+      return keys;
+    }
+    // Merging pairwise needs a power of two runs.
+    runCount = 1 << BitOperations.Log2((uint)runCount);
+    var bounds = new int[runCount + 1];
+    for (var i = 0; i <= runCount; ++i)
+      bounds[i] = (int)((long)keys.Length * i / runCount);
+    RunInParallel(runCount, i => Array.Sort(keys, bounds[i], bounds[i + 1] - bounds[i], Comparer));
+    var source = keys;
+    var target = new TKey[keys.Length];
+    for (var width = 1; width < runCount; width *= 2)
+    {
+      var (from, to, runs) = (source, target, width);
+      RunInParallel(runCount / (2 * runs), j =>
+          Merge(from, bounds[2 * j * runs], bounds[(2 * j + 1) * runs], bounds[(2 * j + 2) * runs], to));
+      (source, target) = (target, source);
+    }
+    return source;
+  }
+
+  /// <summary>
+  /// Merges two adjacent sorted ranges of the source, [start, middle) and [middle, end),
+  /// into the same positions of the target.
+  /// </summary>
+  void Merge(TKey[] source, int start, int middle, int end, TKey[] target)
+  {
+    var (i, j, k) = (start, middle, start);
+    try
+    {
+      while (i < middle && j < end)
+        target[k++] = Comparer.Compare(source[j], source[i]) < 0 ? source[j++] : source[i++];
+    }
+    catch (Exception e)
+    {
+      // Array.Sort reports a failed comparison this way too.
+      throw new InvalidOperationException("Failed to compare two keys.", e);
+    }
+    Array.Copy(source, i, target, k, middle - i);
+    Array.Copy(source, j, target, k + middle - i, end - j);
+  }
+
+  /// <summary>
+  /// Runs the body for 0 to count - 1 on several threads, the calling thread included,
+  /// so it completes even when the thread pool is busy. Throws the first failure as it is.
+  /// </summary>
+  static void RunInParallel(int count, Action<int> body)
+  {
+    try
+    {
+      Parallel.For(0, count, body);
+    }
+    catch (AggregateException e)
+    {
+      ExceptionDispatchInfo.Capture(e.InnerExceptions[0]).Throw();
+    }
   }
 }
