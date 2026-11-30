@@ -117,13 +117,14 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
     var length = segment.Length;
     if (length == 0)
       return SegmentVisitAction.NextSegment;
-    for (var position = segment.GetFirstGreaterOrEqualPosition(in key);
-        position < length;
-        ++position)
+    var position = segment.SeekEntry(in key, out var recordKey, out var recordValue);
+    while (position < length)
     {
-      var action = visitor.Visit(segment.GetKey(position), segment.GetValue(position));
+      var action = visitor.Visit(in recordKey, in recordValue);
       if (action != SegmentVisitAction.NextRecord)
         return action;
+      if (++position < length)
+        segment.GetEntry(position, out recordKey, out recordValue);
     }
     return SegmentVisitAction.NextSegment;
   }

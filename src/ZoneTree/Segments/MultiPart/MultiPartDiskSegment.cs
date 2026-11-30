@@ -386,6 +386,34 @@ public sealed class MultiPartDiskSegment<TKey, TValue> : IDiskSegment<TKey, TVal
     return off + position;
   }
 
+  public long SeekEntry(in TKey key, out TKey foundKey, out TValue foundValue)
+  {
+    (var right, _) = SearchFirstGreaterOrEqualPositionInSparseArray(in key);
+    // Inside a part: the part searches and reads. Elsewhere the position is a part's
+    // first or last key, or the end.
+    if (right % 2 == 1 && right < PartKeys.Length)
+    {
+      var partIndex = right / 2;
+      var part = Parts[partIndex];
+      var position = part.SeekEntry(in key, out foundKey, out foundValue);
+      if (position < part.Length)
+      {
+        for (var i = 0; i < partIndex; ++i)
+          position += Parts[i].Length;
+        return position;
+      }
+    }
+    var result = GetFirstGreaterOrEqualPosition(in key);
+    if (result < Length)
+    {
+      GetEntry(result, out foundKey, out foundValue);
+      return result;
+    }
+    foundKey = default;
+    foundValue = default;
+    return result;
+  }
+
   public IIndexedReader<TKey, TValue> GetIndexedReader()
   {
     return this;
@@ -434,6 +462,34 @@ public sealed class MultiPartDiskSegment<TKey, TValue> : IDiskSegment<TKey, TVal
     if (localIndex == len - 1)
       return PartKeys[partIndex * 2 + 1];
     return DiskSegmentEstimates.GetKeyNear(Parts[partIndex], localIndex);
+  }
+
+  public void GetEntry(long index, out TKey key, out TValue value)
+  {
+    long off = 0;
+    var partIndex = 0;
+    var len = Parts[partIndex].Length;
+    while (off + len <= index)
+    {
+      off += len;
+      ++partIndex;
+      len = Parts[partIndex].Length;
+    }
+    var localIndex = index - off;
+
+    if (localIndex == 0)
+    {
+      key = PartKeys[partIndex * 2];
+      value = PartValues[partIndex * 2];
+      return;
+    }
+    if (localIndex == len - 1)
+    {
+      key = PartKeys[partIndex * 2 + 1];
+      value = PartValues[partIndex * 2 + 1];
+      return;
+    }
+    Parts[partIndex].GetEntry(localIndex, out key, out value);
   }
 
   public TValue GetValue(long index)
