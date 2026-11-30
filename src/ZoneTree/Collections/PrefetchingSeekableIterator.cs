@@ -78,6 +78,19 @@ public sealed class PrefetchingSeekableIterator<TKey, TValue> : ISeekableIterato
 
   public bool HasCurrent => position >= 0 && position < Length;
 
+  /// <summary>
+  /// Reads the current record with one check of the position and the buffer,
+  /// where <see cref="CurrentKey"/> and <see cref="CurrentValue"/> check twice.
+  /// </summary>
+  public void ReadCurrent(out TKey key, out TValue value)
+  {
+    EnsureHasCurrent();
+    EnsureBufferContainsPosition();
+    var index = (int)(position - bufferStart);
+    key = keys[index];
+    value = values[index];
+  }
+
   public bool IsBeginningOfAPart => IndexedReader.IsBeginningOfAPart(position);
 
   public bool IsEndOfAPart => IndexedReader.IsEndOfAPart(position);
@@ -190,11 +203,12 @@ public sealed class PrefetchingSeekableIterator<TKey, TValue> : ISeekableIterato
       var continues = bufferLength > 0 && (fillBackwards
           ? position == bufferStart - 1
           : position == bufferStart + bufferLength);
-      sequentialReads = continues ? sequentialReads + 1 : 0;
+      // The count stops growing once batches reach any useful size.
+      sequentialReads = continues ? Math.Min(sequentialReads + 1, AdaptiveSingleReads + 24) : 0;
       if (sequentialReads < AdaptiveSingleReads)
         size = 1;
       else
-        size = Math.Min(size, AdaptiveFirstBatch << Math.Min(sequentialReads - AdaptiveSingleReads, 16));
+        size = (int)Math.Min(size, (long)AdaptiveFirstBatch << (sequentialReads - AdaptiveSingleReads));
     }
     var start = fillBackwards
         ? Math.Max(0, position - size + 1)

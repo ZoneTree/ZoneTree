@@ -24,6 +24,12 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
 
   ISeekableIterator<TKey, TValue> SingleIterator;
 
+  /// <summary>
+  /// The single iterator when it reads a disk segment. The sealed type makes its
+  /// calls direct, and it reads a record with one check of its buffer.
+  /// </summary>
+  PrefetchingSeekableIterator<TKey, TValue> SingleDiskIterator;
+
   bool SingleIteratorHasCurrent;
 
   /// <summary>
@@ -239,6 +245,7 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
     SingleIterator = Heap.Count == 1
         ? SeekableIterators[Heap.Min.SegmentIndex]
         : null;
+    SingleDiskIterator = SingleIterator as PrefetchingSeekableIterator<TKey, TValue>;
     SingleIteratorHasCurrent = SingleIterator != null;
     SingleIteratorChecksPrev = true;
   }
@@ -250,11 +257,22 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
     // Read the next entry only on demand, avoiding an unused prefetch at the
     // end of a limited scan.
     var iterator = SingleIterator;
+    var diskIterator = SingleDiskIterator;
     while (SingleIteratorHasCurrent)
     {
-      var key = iterator.CurrentKey;
-      var value = iterator.CurrentValue;
-      SingleIteratorHasCurrent = IsReverseIterator ? iterator.Prev() : iterator.Next();
+      TKey key;
+      TValue value;
+      if (diskIterator != null)
+      {
+        diskIterator.ReadCurrent(out key, out value);
+        SingleIteratorHasCurrent = IsReverseIterator ? diskIterator.Prev() : diskIterator.Next();
+      }
+      else
+      {
+        key = iterator.CurrentKey;
+        value = iterator.CurrentValue;
+        SingleIteratorHasCurrent = IsReverseIterator ? iterator.Prev() : iterator.Next();
+      }
       if (!IncludeDeletedRecords && IsDeleted(key, value))
       {
         PrevKey = key;
@@ -283,6 +301,7 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
     IsHeapFilled = false;
     Heap = null;
     SingleIterator = null;
+    SingleDiskIterator = null;
     SingleIteratorHasCurrent = false;
     DetachFromDiskSegments();
     SeekableIterators = null;

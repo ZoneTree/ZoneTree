@@ -247,16 +247,24 @@ internal abstract class MvccReader<TKey, TValue> : IReadTransaction<TKey, TValue
     }
   }
 
+  /// <summary>
+  /// Removes a disposed iterator from the open ones. Its last range joins the read set
+  /// under the same lock, so an end of the transaction that no longer finds the iterator
+  /// finds its range.
+  /// </summary>
   internal void OnIteratorDisposed(MvccTransactionIterator<TKey, TValue> iterator)
   {
     lock (BookkeepingLock)
+    {
+      iterator.PublishRangeLocked();
       OpenIterators?.Remove(iterator);
+    }
   }
 
   /// <summary>
   /// Releases the storage iterators. Open iterators hold segments that merges
   /// would otherwise delete, and they cannot be used after the transaction ends.
-  /// Called after the operations stopped.
+  /// Called after the operations stopped, before the commit reads the read set.
   /// </summary>
   protected void ReleaseReaders()
   {
@@ -266,6 +274,11 @@ internal abstract class MvccReader<TKey, TValue> : IReadTransaction<TKey, TValue
       if (OpenIterators == null || OpenIterators.Count == 0)
         return;
       iterators = OpenIterators.ToArray();
+      // The ranges the open iterators read join the read set here, not in their
+      // disposal: a caller that disposes one concurrently can win the disposal and
+      // publish later. No call of an iterator runs, so their ranges hold still.
+      foreach (var iterator in iterators)
+        iterator.PublishRangeLocked();
     }
     for (var i = iterators.Length - 1; i >= 0; --i)
       iterators[i].Dispose();
