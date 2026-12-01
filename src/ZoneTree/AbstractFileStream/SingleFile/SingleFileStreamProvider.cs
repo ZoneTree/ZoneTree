@@ -1,0 +1,1829 @@
+using System.Buffers;
+using System.IO.Hashing;
+using System.Security.Cryptography;
+using System.Text;
+using ZoneTree.Exceptions;
+
+namespace ZoneTree.AbstractFileStream.SingleFile;
+
+/// <summary>
+/// Keeps every file of one or more trees inside one container file: a header, a file table, an extent allocator and
+/// a journal of metadata changes, in a file that the provider holds with an exclusive lock.
+/// </summary>
+/// <remarks>
+/// <para>
+/// <b>Data</b> goes straight to the extents of its file and is never written twice. A file grows by extents that
+/// double with its size up to <see cref="SingleFileOptions.MaximumExtentSize"/>, and grows its last extent in place
+/// when the space after it is free.
+/// </para>
+/// <para>
+/// <b>Metadata</b> changes are journal records: creating, deleting and renaming files, directories, extent changes
+/// and lengths. Each operation is one record with a checksum, so after a crash it happened completely or not at all.
+/// A record reaches the operating system before the operation returns, as a file system's metadata does, so a crash
+/// of the process loses no completed operation, as on a local disk.
+/// </para>
+/// <para>
+/// <b>Lengths</b> come in two kinds. A length record states a length whose bytes were durable when it was written.
+/// An extension record claims more bytes, with their hash: recovery extends the file over them only when they still
+/// match, so a power loss that kept the record but not the bytes shortens the file instead of exposing stale bytes
+/// of a deleted file. The claim lets <see cref="IFileStream.Flush(bool)"/> make a file's data and its new length
+/// durable with one sync.
+/// </para>
+/// <para>
+/// <b>Durability</b> follows the local file system: <see cref="SyncDirectory"/> makes every completed metadata
+/// change durable, and <see cref="IFileStream.Flush(bool)"/> makes the file's data durable together with every
+/// record about the file, including its name. Records become durable in groups, a group per sync, and recovery
+/// replays a prefix of the records.
+/// </para>
+/// <para>
+/// <b>Free space</b>: a deleted or truncated file's extents become free once the record that releases them is
+/// durable, never earlier, so a power loss cannot bring back a file whose blocks another file overwrote. The
+/// container file shrinks when its free tail reaches <see cref="SingleFileOptions.TruncateThreshold"/>.
+/// </para>
+/// <para>
+/// <see cref="FileShare"/> is not enforced between the streams of one provider, and a file that is deleted while a
+/// stream holds it open stays readable and writable through that stream until it closes, as on Linux.
+/// </para>
+/// </remarks>
+public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
+{
+  readonly IContainerDevice Device;
+
+  readonly SingleFileOptions Options;
+
+  // The namespace, the journal writer, the allocator and every extent list change.
+  readonly object MetaLock = new();
+
+  // Serializes the syncs that make journal groups durable, and checkpoints.
+  readonly object SyncGate = new();
+
+  readonly Dictionary<string, ContainerInode> Names = new(StringComparer.Ordinal);
+
+  readonly HashSet<string> Directories = new(StringComparer.Ordinal);
+
+  readonly Queue<(long Sequence, Extent Extent)> PendingFrees = new();
+
+  readonly ContainerWriter Operations = new();
+
+  readonly ContainerWriter Record = new();
+
+  readonly ContainerWriter Group = new();
+
+  JournalState Mirror;
+
+  ContainerHeader Header;
+
+  int CurrentSlot;
+
+  ExtentAllocator Allocator;
+
+  long LastSequence;
+
+  long DurableSequence;
+
+  long SessionStartSequence;
+
+  // The open group: its offset in the journal region, and whether it has records yet.
+  long GroupOffset;
+
+  bool GroupOpen;
+
+  long NextGroupNumber;
+
+  bool CheckpointWanted;
+
+  // Bytes written to the device and not yet covered by a sync: an estimate that chooses the sync path.
+  long UnsyncedBytes;
+
+  volatile Exception Failure;
+
+  volatile bool IsDisposed;
+
+  /// <summary>The path of the container file.</summary>
+  public string ContainerPath => Device.Path;
+
+  SingleFileStreamProvider(IContainerDevice device, SingleFileOptions options)
+  {
+    Device = device;
+    Options = options;
+  }
+
+  /// <summary>
+  /// Opens the container at the path, or creates it, and takes an exclusive lock on it until the provider is
+  /// disposed.
+  /// </summary>
+  /// <exception cref="IOException">Another process holds the container open.</exception>
+  /// <exception cref="SingleFileCorruptionException">The container is damaged.</exception>
+  public static SingleFileStreamProvider Open(string path, SingleFileOptions options = null)
+      => Open(path, options, createIfMissing: true);
+
+  /// <inheritdoc cref="Open(string, SingleFileOptions)"/>
+  /// <param name="path">The path of the container file.</param>
+  /// <param name="options">The options, or null for the defaults.</param>
+  /// <param name="createIfMissing">Creates a missing container; false throws <see cref="FileNotFoundException"/>.</param>
+  public static SingleFileStreamProvider Open(string path, SingleFileOptions options, bool createIfMissing)
+  {
+    ArgumentNullException.ThrowIfNull(path);
+    path = Path.GetFullPath(path);
+    var existed = File.Exists(path);
+    if (!existed && !createIfMissing)
+      throw new FileNotFoundException($"The single-file container '{path}' does not exist.", path);
+    if (!existed)
+    {
+      var directory = Path.GetDirectoryName(path);
+      if (!string.IsNullOrEmpty(directory))
+        new LocalFileStreamProvider().GetDurableFileOperations().CreateDirectory(directory);
+    }
+    var device = LocalContainerDevice.Open(path, createIfMissing);
+    // A new container file's name is durable once its directory is synced.
+    return Open(device, options, () => DirectorySync.Flush(Path.GetDirectoryName(path)));
+  }
+
+  /// <summary>Opens a container on a device, which the provider then owns.</summary>
+  internal static SingleFileStreamProvider Open(IContainerDevice device, SingleFileOptions options, Action afterCreate = null)
+  {
+    options = options?.Clone() ?? new SingleFileOptions();
+    options.Validate();
+    var provider = new SingleFileStreamProvider(device, options);
+    try
+    {
+      provider.Load(afterCreate);
+      return provider;
+    }
+    catch
+    {
+      device.Dispose();
+      throw;
+    }
+  }
+
+  #region Opening and recovery
+
+  void Load(Action afterCreate)
+  {
+    var slots = new byte[ContainerFormat.DataStart];
+    var read = Device.Read(0, slots);
+    var first = read >= ContainerFormat.HeaderSlotSize
+        ? ContainerHeader.TryRead(slots.AsSpan(0, (int)ContainerFormat.HeaderSlotSize), Device.Path)
+        : null;
+    var second = read >= ContainerFormat.DataStart
+        ? ContainerHeader.TryRead(slots.AsSpan((int)ContainerFormat.HeaderSlotSize), Device.Path)
+        : null;
+    if (first == null && second == null)
+    {
+      // Creation writes slot 0 and then slot 1, each durably, and a checkpoint rewrites one slot at a time. So a
+      // container whose slot 1 never got content was never completely created, and anything else is damage.
+      if (!ContainerFormat.IsZero(slots.AsSpan((int)ContainerFormat.HeaderSlotSize)))
+        throw ContainerFormat.Corrupt(Device.Path, "neither header slot is valid.");
+      Initialize();
+      afterCreate?.Invoke();
+      return;
+    }
+    if (second == null || (first != null && first.Generation > second.Generation))
+    {
+      Header = first;
+      CurrentSlot = 0;
+    }
+    else
+    {
+      Header = second;
+      CurrentSlot = 1;
+    }
+    var length = Device.Length;
+    if (Header.SnapshotLength <= 0 || Header.SnapshotLength > int.MaxValue ||
+        Header.SnapshotOffset < ContainerFormat.DataStart || !ContainerFormat.IsAligned(Header.SnapshotOffset) ||
+        Header.JournalCapacity <= 0 || Header.JournalCapacity > int.MaxValue ||
+        Header.JournalOffset < ContainerFormat.DataStart || !ContainerFormat.IsAligned(Header.JournalOffset) ||
+        !ContainerFormat.IsAligned(Header.JournalCapacity) ||
+        Header.SnapshotOffset + Header.SnapshotLength > length)
+      throw ContainerFormat.Corrupt(Device.Path, "its header points outside the file.");
+
+    var snapshot = new byte[Header.SnapshotLength];
+    if (Device.Read(Header.SnapshotOffset, snapshot) != snapshot.Length)
+      throw ContainerFormat.Corrupt(Device.Path, "its snapshot is truncated.");
+    Mirror = JournalState.DeserializeSnapshot(snapshot, Header.Generation, Device.Path);
+
+    var journal = new byte[Header.JournalCapacity];
+    Device.Read(Header.JournalOffset, journal);
+    // A checkpoint writes its first record at the start of the journal only after its header is durable. Such a
+    // record with no valid header of its generation means a durable header was damaged; the older slot would lose
+    // every record since.
+    if (JournalState.TryParseRecord(journal, Header.Generation + 1, out _, out _, out _))
+      throw ContainerFormat.Corrupt(Device.Path, "its newest header slot is damaged.");
+    var replay = Mirror.Replay(journal, Header.Generation, Header.JournalStartSequence, Device.Path);
+
+    var used = new List<Extent>
+    {
+      new(Header.JournalOffset, Header.JournalCapacity),
+      new(Header.SnapshotOffset, ContainerFormat.AlignUp(Header.SnapshotLength)),
+    };
+    foreach (var file in Mirror.Files.Values)
+      used.AddRange(file.Extents);
+    Allocator = ExtentAllocator.FromUsed(used, ContainerFormat.DataStart)
+        ?? throw ContainerFormat.Corrupt(Device.Path, "two files share blocks, or an extent is misaligned.");
+
+    var hasClaims = false;
+    var lengths = new Dictionary<long, long>();
+    foreach (var file in Mirror.Files.Values)
+    {
+      if (file.Base > file.Capacity)
+        throw ContainerFormat.Corrupt(Device.Path, $"the file '{file.Name}' is longer than its extents.");
+      hasClaims |= file.Extends.Count > 0;
+      lengths[file.Id] = VerifyClaims(file);
+    }
+
+    LastSequence = replay.LastSequence;
+    DurableSequence = LastSequence;
+    var recover = hasClaims || (!replay.EndsWithClose && replay.RecordCount > 0);
+    if (recover)
+    {
+      // The records and the bytes the claims matched may be only in the page cache, after a crash of the process.
+      // One sync makes all of them durable, and the checkpoint below turns every verified length into a trusted
+      // one, so later sessions never verify these claims again and never build on records that are not durable.
+      Device.Sync();
+      foreach (var file in Mirror.Files.Values)
+      {
+        file.Base = lengths[file.Id];
+        file.Extends.Clear();
+      }
+    }
+    foreach (var file in Mirror.Files.Values)
+      AddLiveFile(file, lengths[file.Id]);
+    foreach (var directory in Mirror.Directories)
+      Directories.Add(directory);
+
+    if (recover)
+    {
+      WriteCheckpoint();
+    }
+    else
+    {
+      GroupOffset = ContainerFormat.AlignUp(replay.EndOffset);
+      NextGroupNumber = replay.LastGroup + 1;
+      if (GroupOffset >= Header.JournalCapacity * 3 / 4)
+        CheckpointWanted = true;
+    }
+    SessionStartSequence = LastSequence;
+    TruncateFreeTail(force: false);
+  }
+
+  /// <summary>Extends the base length of a file over the claims whose bytes still match.</summary>
+  long VerifyClaims(MirrorFile file)
+  {
+    var length = file.Base;
+    if (file.Extends.Count == 0)
+      return length;
+    var capacity = file.Capacity;
+    var buffer = ArrayPool<byte>.Shared.Rent(1 << 16);
+    try
+    {
+      var hash = new XxHash3();
+      foreach (var claim in file.Extends)
+      {
+        if (claim.From > length || claim.To <= length || claim.To > capacity)
+          continue;
+        hash.Reset();
+        for (var position = claim.From; position < claim.To;)
+        {
+          var count = (int)Math.Min(buffer.Length, claim.To - position);
+          ReadMirrorFile(file, position, buffer.AsSpan(0, count));
+          hash.Append(buffer.AsSpan(0, count));
+          position += count;
+        }
+        if (hash.GetCurrentHashAsUInt64() == claim.Hash)
+          length = claim.To;
+      }
+      return length;
+    }
+    finally
+    {
+      ArrayPool<byte>.Shared.Return(buffer);
+    }
+  }
+
+  void ReadMirrorFile(MirrorFile file, long position, Span<byte> buffer)
+  {
+    long start = 0;
+    foreach (var extent in file.Extents)
+    {
+      if (buffer.IsEmpty)
+        return;
+      if (position < start + extent.Length)
+      {
+        var within = position - start;
+        var count = (int)Math.Min(buffer.Length, extent.Length - within);
+        var read = Device.Read(extent.Offset + within, buffer[..count]);
+        buffer[read..count].Clear();
+        buffer = buffer[count..];
+        position += count;
+      }
+      start += extent.Length;
+    }
+  }
+
+  void AddLiveFile(MirrorFile file, long length)
+  {
+    var inode = new ContainerInode(file.Id) { Name = file.Name };
+    foreach (var extent in file.Extents)
+    {
+      inode.ExtentStarts.Add(inode.Capacity);
+      inode.Extents.Add(extent);
+      inode.Capacity += extent.Length;
+    }
+    inode.RecordedExtents = inode.Extents.Count;
+    inode.Length = length;
+    inode.DurableLength = length;
+    inode.JournalLength = length;
+    inode.PendingBase = length;
+    inode.ProtectStart = length;
+    inode.ProtectEnd = length;
+    inode.HashEnd = length;
+    Names.Add(file.Name, inode);
+  }
+
+  void Initialize()
+  {
+    var journalSize = Options.JournalSize;
+    Header = new ContainerHeader
+    {
+      Generation = 1,
+      ContainerId = BitConverter.ToUInt64(RandomNumberGenerator.GetBytes(8)),
+      JournalOffset = ContainerFormat.DataStart,
+      JournalCapacity = journalSize,
+      JournalStartSequence = 1,
+      NextFileId = 1,
+    };
+    Mirror = new JournalState();
+    var snapshot = Mirror.SerializeSnapshot(Header.Generation);
+    Header.SnapshotOffset = Header.JournalOffset + journalSize;
+    Header.SnapshotLength = snapshot.Length;
+    // Writing the journal region once lets the file system allocate it now, so that the durable writes of journal
+    // groups later overwrite blocks in place.
+    var zeros = new byte[Math.Min(journalSize, 1 << 20)];
+    for (long position = 0; position < journalSize; position += zeros.Length)
+      Device.Write(Header.JournalOffset + position, zeros.AsSpan(0, (int)Math.Min(zeros.Length, journalSize - position)));
+    Device.Write(Header.SnapshotOffset, snapshot);
+    Device.Sync();
+    var header = Header.Serialize();
+    Device.Write(0, header);
+    Device.Sync();
+    Device.Write(ContainerFormat.HeaderSlotSize, header);
+    Device.Sync();
+    CurrentSlot = 0;
+    Allocator = ExtentAllocator.FromUsed(
+        new[]
+        {
+          new Extent(Header.JournalOffset, journalSize),
+          new Extent(Header.SnapshotOffset, ContainerFormat.AlignUp(snapshot.Length)),
+        },
+        ContainerFormat.DataStart);
+    LastSequence = 0;
+    DurableSequence = 0;
+    SessionStartSequence = 0;
+    GroupOffset = 0;
+    NextGroupNumber = 0;
+  }
+
+  #endregion
+
+  #region Journal
+
+  sealed record SealedGroup(long Offset, byte[] Bytes, long LastSequence);
+
+  void BeginOperations() => Operations.Reset();
+
+  void OpLink(string name, long id)
+  {
+    Operations.U8((byte)JournalOp.Link);
+    Operations.I64(id);
+    Operations.String(name);
+  }
+
+  void OpExtents(ContainerInode inode)
+  {
+    var keep = inode.RecordedExtents;
+    Operations.U8((byte)JournalOp.Extents);
+    Operations.I64(inode.Id);
+    Operations.I32(keep);
+    Operations.I32(inode.Extents.Count - keep);
+    for (var i = keep; i < inode.Extents.Count; ++i)
+    {
+      Operations.I64(inode.Extents[i].Offset);
+      Operations.I64(inode.Extents[i].Length);
+    }
+  }
+
+  void OpLength(JournalOp op, long id, long length)
+  {
+    Operations.U8((byte)op);
+    Operations.I64(id);
+    Operations.I64(length);
+  }
+
+  void OpExtend(long id, long from, long to, ulong hash)
+  {
+    Operations.U8((byte)JournalOp.Extend);
+    Operations.I64(id);
+    Operations.I64(from);
+    Operations.I64(to);
+    Operations.U64(hash);
+  }
+
+  /// <summary>
+  /// Appends the operations as one record, writes it to the journal region and applies it to the mirror. The caller
+  /// holds the metadata lock.
+  /// </summary>
+  long AppendOperations()
+  {
+    if (!GroupOpen)
+    {
+      var operations = Operations.ToArray();
+      Operations.Reset();
+      Operations.U8((byte)JournalOp.GroupStart);
+      Operations.I64(NextGroupNumber);
+      Operations.I64(DurableSequence);
+      ++NextGroupNumber;
+      GroupOpen = true;
+      Group.Reset();
+      AppendRecord(Operations.Written);
+      Operations.Reset();
+      Operations.Bytes(operations);
+    }
+    return AppendRecord(Operations.Written);
+  }
+
+  long AppendRecord(ReadOnlySpan<byte> operations)
+  {
+    ThrowIfFailed();
+    var total = ContainerFormat.RecordHeaderSize + operations.Length + ContainerFormat.RecordTrailerSize;
+    if (total > ContainerFormat.MaximumRecordSize)
+      throw new IOException("A metadata change of the single-file container is too large.");
+    var position = GroupOffset + Group.Length;
+    if (position + total > Header.JournalCapacity)
+    {
+      var full = new IOException($"The journal of the single-file container '{Device.Path}' is full.");
+      Fail(full);
+      throw full;
+    }
+    var sequence = LastSequence + 1;
+    Record.Reset();
+    Record.U32((uint)total);
+    Record.U32(ContainerFormat.RecordMagic);
+    Record.I64(Header.Generation);
+    Record.I64(sequence);
+    Record.Bytes(operations);
+    Record.U64(ContainerFormat.Hash(Record.Written));
+    try
+    {
+      Device.Write(Header.JournalOffset + position, Record.Written);
+    }
+    catch (Exception e)
+    {
+      Fail(e);
+      throw;
+    }
+    Group.Bytes(Record.Written);
+    LastSequence = sequence;
+    Mirror.Apply(operations);
+    if (position + total > Header.JournalCapacity * 3 / 4)
+      CheckpointWanted = true;
+    return sequence;
+  }
+
+  /// <summary>Closes the open group. The caller holds the metadata lock and the sync gate.</summary>
+  SealedGroup SealGroup()
+  {
+    if (!GroupOpen)
+      return null;
+    var group = new SealedGroup(Header.JournalOffset + GroupOffset, Group.ToArray(), LastSequence);
+    GroupOffset = ContainerFormat.AlignUp(GroupOffset + Group.Length);
+    Group.Reset();
+    GroupOpen = false;
+    return group;
+  }
+
+  void WriteGroupDurably(SealedGroup group)
+  {
+    try
+    {
+      if (Device.SupportsWriteThrough)
+        Device.WriteThrough(group.Offset, group.Bytes);
+      else
+        Device.Sync();
+    }
+    catch (Exception e)
+    {
+      Fail(e);
+      throw;
+    }
+  }
+
+  /// <summary>Makes every record up to the sequence number durable.</summary>
+  void SyncJournal(long sequence)
+  {
+    if (Volatile.Read(ref DurableSequence) >= sequence)
+      return;
+    lock (SyncGate)
+    {
+      if (DurableSequence >= sequence)
+        return;
+      SealedGroup group;
+      lock (MetaLock)
+      {
+        ThrowIfFailed();
+        group = SealGroup();
+      }
+      if (group != null)
+      {
+        WriteGroupDurably(group);
+        lock (MetaLock)
+          MarkDurable(group.LastSequence);
+      }
+      CheckpointIfWanted();
+    }
+  }
+
+  /// <summary>Syncs the whole container: every write and every record so far.</summary>
+  void SyncAll()
+  {
+    lock (SyncGate)
+    {
+      SealedGroup group;
+      lock (MetaLock)
+      {
+        ThrowIfFailed();
+        group = SealGroup();
+      }
+      var unsynced = Volatile.Read(ref UnsyncedBytes);
+      try
+      {
+        Device.Sync();
+      }
+      catch (Exception e)
+      {
+        Fail(e);
+        throw;
+      }
+      Interlocked.Add(ref UnsyncedBytes, -unsynced);
+      if (group != null)
+      {
+        lock (MetaLock)
+          MarkDurable(group.LastSequence);
+      }
+      CheckpointIfWanted();
+    }
+  }
+
+  /// <summary>
+  /// Records that the journal is durable up to the sequence number, and frees the extents that durable records
+  /// released. The caller holds the metadata lock.
+  /// </summary>
+  void MarkDurable(long sequence)
+  {
+    if (sequence > DurableSequence)
+      Volatile.Write(ref DurableSequence, sequence);
+    var released = false;
+    while (PendingFrees.Count > 0 && PendingFrees.Peek().Sequence <= DurableSequence)
+    {
+      Allocator.Release(PendingFrees.Dequeue().Extent);
+      released = true;
+    }
+    if (released)
+      TruncateFreeTail(force: false);
+  }
+
+  void TruncateFreeTail(bool force)
+  {
+    var physical = Device.Length;
+    var end = Allocator.End;
+    if (physical <= end || (!force && physical - end < Options.TruncateThreshold))
+      return;
+    try
+    {
+      Device.SetLength(end);
+    }
+    catch (Exception e)
+    {
+      Fail(e);
+      throw;
+    }
+  }
+
+  /// <summary>
+  /// Queues extents to become free once the latest record is durable. The caller holds the metadata lock and has
+  /// appended the record that stops using them.
+  /// </summary>
+  void FreeLater(IEnumerable<Extent> extents)
+  {
+    foreach (var extent in extents)
+    {
+      if (extent.Length > 0)
+        PendingFrees.Enqueue((LastSequence, extent));
+    }
+    if (PendingFrees.Count > 0 && PendingFrees.Peek().Sequence <= DurableSequence)
+      MarkDurable(DurableSequence);
+  }
+
+  /// <summary>Checkpoints when the journal is three quarters full. The caller holds no metadata lock.</summary>
+  void EnsureJournalSpace()
+  {
+    if (!Volatile.Read(ref CheckpointWanted))
+      return;
+    lock (SyncGate)
+      CheckpointIfWanted();
+  }
+
+  /// <summary>The caller holds the sync gate.</summary>
+  void CheckpointIfWanted()
+  {
+    lock (MetaLock)
+    {
+      if (!CheckpointWanted || Failure != null || IsDisposed)
+        return;
+      // The open group needs no durable write: the snapshot holds its records, and a crash before the new header
+      // is durable leaves the old header, whose journal loses only records that no sync acknowledged.
+      SealGroup();
+      WriteCheckpoint();
+    }
+  }
+
+  /// <summary>
+  /// Writes the mirror as a new snapshot and points the other header slot to it, which starts an empty journal.
+  /// The caller holds the metadata lock and the sync gate, and no group is open.
+  /// </summary>
+  /// <remarks>
+  /// The snapshot is durable before the header that points to it is written, and the header write replaces the slot
+  /// that is not current, so a crash leaves one valid header whose snapshot and journal give the same file table.
+  /// The old snapshot is free once the new header is durable: from then on, recovery reads only the new slot,
+  /// because the next checkpoint writes the old slot.
+  /// </remarks>
+  void WriteCheckpoint()
+  {
+    try
+    {
+      var generation = Header.Generation + 1;
+      var snapshot = Mirror.SerializeSnapshot(generation);
+      var size = ContainerFormat.AlignUp(snapshot.Length);
+      var region = Allocator.Allocate(size, size);
+      WriteDurably(region.Offset, snapshot);
+      var header = new ContainerHeader
+      {
+        Generation = generation,
+        ContainerId = Header.ContainerId,
+        SnapshotOffset = region.Offset,
+        SnapshotLength = snapshot.Length,
+        JournalOffset = Header.JournalOffset,
+        JournalCapacity = Header.JournalCapacity,
+        JournalStartSequence = LastSequence + 1,
+        NextFileId = Mirror.NextFileId,
+      };
+      var slot = 1 - CurrentSlot;
+      WriteDurably(slot * ContainerFormat.HeaderSlotSize, header.Serialize());
+      var old = new Extent(Header.SnapshotOffset, ContainerFormat.AlignUp(Header.SnapshotLength));
+      Header = header;
+      CurrentSlot = slot;
+      GroupOffset = 0;
+      GroupOpen = false;
+      Group.Reset();
+      NextGroupNumber = 0;
+      CheckpointWanted = false;
+      Allocator.Release(old);
+      // The snapshot holds every record, so every record is durable now, and the extents they freed are free.
+      MarkDurable(LastSequence);
+      ++CheckpointCount;
+    }
+    catch (Exception e)
+    {
+      Fail(e);
+      throw;
+    }
+  }
+
+  void WriteDurably(long offset, ReadOnlySpan<byte> bytes)
+  {
+    if (Device.SupportsWriteThrough)
+    {
+      Device.WriteThrough(offset, bytes);
+      return;
+    }
+    Device.Write(offset, bytes);
+    Device.Sync();
+  }
+
+  #endregion
+
+  #region File data
+
+  internal int ReadData(ContainerInode inode, long position, Span<byte> buffer)
+  {
+    if (buffer.IsEmpty)
+      return 0;
+    inode.Rw.EnterReadLock();
+    try
+    {
+      var length = inode.Length;
+      if (position >= length)
+        return 0;
+      var count = (int)Math.Min(buffer.Length, length - position);
+      ReadRange(inode, position, buffer[..count]);
+      return count;
+    }
+    finally
+    {
+      inode.Rw.ExitReadLock();
+    }
+  }
+
+  /// <summary>Reads bytes below the capacity. The caller holds the file's lock.</summary>
+  void ReadRange(ContainerInode inode, long position, Span<byte> buffer)
+  {
+    var index = inode.FindExtent(position);
+    while (!buffer.IsEmpty)
+    {
+      var extent = inode.Extents[index];
+      var within = position - inode.ExtentStarts[index];
+      var count = (int)Math.Min(buffer.Length, extent.Length - within);
+      var read = Device.Read(extent.Offset + within, buffer[..count]);
+      // Blocks past the physical end of the container read as zeros.
+      if (read < count)
+        buffer[read..count].Clear();
+      buffer = buffer[count..];
+      position += count;
+      ++index;
+    }
+  }
+
+  internal void WriteData(ContainerInode inode, long position, ReadOnlySpan<byte> data, bool record)
+  {
+    if (data.IsEmpty && !record)
+      return;
+    if (record)
+      EnsureJournalSpace();
+    inode.Rw.EnterWriteLock();
+    try
+    {
+      ThrowIfFailed();
+      var end = position + data.Length;
+      var start = Math.Min(position, inode.Length);
+      if (end > start)
+        Unprotect(inode, start, end);
+      if (position > inode.Length)
+        WriteZeros(inode, inode.Length, position);
+      if (!data.IsEmpty)
+      {
+        EnsureCapacity(inode, end);
+        WriteRange(inode, position, data);
+      }
+      if (record)
+        RecordFile(inode);
+    }
+    finally
+    {
+      inode.Rw.ExitWriteLock();
+    }
+  }
+
+  void WriteZeros(ContainerInode inode, long from, long to)
+  {
+    EnsureCapacity(inode, to);
+    var zeros = ArrayPool<byte>.Shared.Rent((int)Math.Min(1 << 20, to - from));
+    try
+    {
+      Array.Clear(zeros);
+      while (from < to)
+      {
+        var count = (int)Math.Min(zeros.Length, to - from);
+        WriteRange(inode, from, zeros.AsSpan(0, count));
+        from += count;
+      }
+    }
+    finally
+    {
+      ArrayPool<byte>.Shared.Return(zeros);
+    }
+  }
+
+  /// <summary>Allocates extents up to the end. The caller holds the file's lock exclusively.</summary>
+  void EnsureCapacity(ContainerInode inode, long end)
+  {
+    if (end <= inode.Capacity)
+      return;
+    lock (MetaLock)
+    {
+      ThrowIfFailed();
+      var maximum = Options.MaximumExtentSize;
+      while (inode.Capacity < end)
+      {
+        var need = end - inode.Capacity;
+        // Extents double with the file, so a file of n bytes has O(log n) extents below the maximum size.
+        var size = ContainerFormat.AlignUp(Math.Min(maximum, Math.Max(need, Math.Max(inode.Capacity, ContainerFormat.BlockSize))));
+        if (inode.Extents.Count > 0)
+        {
+          var tail = inode.Extents[^1].End;
+          var taken = Allocator.TryTakeAt(tail, size);
+          if (taken > 0)
+          {
+            inode.AddExtent(new Extent(tail, taken));
+            continue;
+          }
+        }
+        var minimum = Math.Min(size, Math.Max(16 * ContainerFormat.BlockSize, size / 4));
+        inode.AddExtent(Allocator.Allocate(size, minimum));
+      }
+    }
+  }
+
+  /// <summary>Writes bytes below the capacity. The caller holds the file's lock exclusively.</summary>
+  void WriteRange(ContainerInode inode, long position, ReadOnlySpan<byte> data)
+  {
+    var end = position + data.Length;
+    var index = inode.FindExtent(position);
+    var at = position;
+    var remaining = data;
+    try
+    {
+      while (!remaining.IsEmpty)
+      {
+        var extent = inode.Extents[index];
+        var within = at - inode.ExtentStarts[index];
+        var count = (int)Math.Min(remaining.Length, extent.Length - within);
+        Device.Write(extent.Offset + within, remaining[..count]);
+        remaining = remaining[count..];
+        at += count;
+        ++index;
+      }
+    }
+    finally
+    {
+      // A failed write may have changed some of the range, so the range counts as unsynced either way.
+      inode.MarkDirty(position, at);
+      Interlocked.Add(ref UnsyncedBytes, at - position);
+      UpdateHash(inode, position, data[..(int)(at - position)]);
+      if (at > inode.Length)
+        Volatile.Write(ref inode.Length, at);
+    }
+    if (at != end)
+      throw new IOException("A write to the single-file container failed.");
+  }
+
+  static void UpdateHash(ContainerInode inode, long position, ReadOnlySpan<byte> data)
+  {
+    if (!inode.HashValid || data.IsEmpty)
+      return;
+    var end = position + data.Length;
+    if (position == inode.HashEnd && position >= inode.JournalLength)
+    {
+      (inode.Hash ??= new XxHash3()).Append(data);
+      inode.HashEnd = end;
+    }
+    else if (end > inode.JournalLength)
+    {
+      // An overwrite of bytes appended since the last record: the hash is computed again from the bytes.
+      inode.HashValid = false;
+    }
+  }
+
+  ulong HashRange(ContainerInode inode, long from, long to)
+  {
+    var buffer = ArrayPool<byte>.Shared.Rent((int)Math.Min(1 << 16, to - from));
+    try
+    {
+      var hash = new XxHash3();
+      while (from < to)
+      {
+        var count = (int)Math.Min(buffer.Length, to - from);
+        ReadRange(inode, from, buffer.AsSpan(0, count));
+        hash.Append(buffer.AsSpan(0, count));
+        from += count;
+      }
+      return hash.GetCurrentHashAsUInt64();
+    }
+    finally
+    {
+      ArrayPool<byte>.Shared.Return(buffer);
+    }
+  }
+
+  static void ResetHash(ContainerInode inode)
+  {
+    inode.Hash?.Reset();
+    inode.HashEnd = inode.Length;
+    inode.HashValid = true;
+  }
+
+  /// <summary>
+  /// Makes the range safe to overwrite: no extension claim in the journal may hash its bytes, or recovery would
+  /// shorten the file at the overwrite. The caller holds the file's lock exclusively.
+  /// </summary>
+  void Unprotect(ContainerInode inode, long start, long end)
+  {
+    if (end <= inode.ProtectStart || start >= inode.ProtectEnd)
+      return;
+    // A durable base past every claim, with no claim after it, makes every claim obsolete in any replay.
+    if (inode.PendingBaseSequence <= Volatile.Read(ref DurableSequence) &&
+        inode.LastExtendSequence < inode.PendingBaseSequence &&
+        inode.PendingBase >= inode.ProtectEnd)
+    {
+      inode.ProtectStart = inode.ProtectEnd = inode.PendingBase;
+      return;
+    }
+    Promote(inode);
+  }
+
+  /// <summary>
+  /// Makes the file's data durable and writes a durable base over all of it, so that no claim covers its bytes.
+  /// The caller holds the file's lock exclusively.
+  /// </summary>
+  void Promote(ContainerInode inode)
+  {
+    if (inode.IsDirty)
+    {
+      if (Device.SupportsWriteThrough && inode.DirtyEnd - inode.DirtyStart <= Options.RangeSyncLimit)
+      {
+        RewriteDurably(inode, inode.DirtyStart, Math.Min(inode.DirtyEnd, inode.Length));
+        Interlocked.Add(ref UnsyncedBytes, -(inode.DirtyEnd - inode.DirtyStart));
+      }
+      else
+      {
+        SyncAll();
+      }
+      inode.ClearDirty();
+    }
+    inode.DurableLength = inode.Length;
+    long sequence;
+    lock (MetaLock)
+    {
+      ThrowIfFailed();
+      if (inode.Name == null)
+      {
+        // A deleted file's records leave the journal with its unlink.
+        inode.ProtectStart = inode.ProtectEnd = inode.Length;
+        return;
+      }
+      BeginOperations();
+      if (inode.RecordedExtents < inode.Extents.Count)
+        OpExtents(inode);
+      OpLength(JournalOp.Length, inode.Id, inode.Length);
+      sequence = AppendOperations();
+      inode.RecordedExtents = inode.Extents.Count;
+      inode.JournalLength = inode.Length;
+      inode.PendingBase = inode.Length;
+      inode.PendingBaseSequence = sequence;
+      inode.LastRecordSequence = sequence;
+    }
+    ResetHash(inode);
+    SyncJournal(sequence);
+    inode.ProtectStart = inode.ProtectEnd = inode.Length;
+  }
+
+  /// <summary>
+  /// Writes the file's bytes in the range again, durably and by themselves. The caller holds the file's lock, so
+  /// no write of the file changes them in between.
+  /// </summary>
+  void RewriteDurably(ContainerInode inode, long start, long end)
+  {
+    if (end <= start)
+      return;
+    var buffer = ArrayPool<byte>.Shared.Rent((int)Math.Min(1 << 20, end - start));
+    try
+    {
+      var index = inode.FindExtent(start);
+      while (start < end)
+      {
+        var extent = inode.Extents[index];
+        var within = start - inode.ExtentStarts[index];
+        var count = (int)Math.Min(Math.Min(buffer.Length, end - start), extent.Length - within);
+        if (count == extent.Length - within)
+          ++index;
+        var span = buffer.AsSpan(0, count);
+        var read = Device.Read(extent.Offset + within, span);
+        span[read..].Clear();
+        Device.WriteThrough(extent.Offset + within, span);
+        start += count;
+      }
+    }
+    catch (Exception e)
+    {
+      Fail(e);
+      throw;
+    }
+    finally
+    {
+      ArrayPool<byte>.Shared.Return(buffer);
+    }
+  }
+
+  /// <summary>
+  /// Records the file's new extents and appended bytes in the journal, so that they survive a crash of the process.
+  /// The caller holds the file's lock exclusively.
+  /// </summary>
+  void RecordFile(ContainerInode inode)
+  {
+    var from = inode.JournalLength;
+    var to = inode.Length;
+    if (to == from && inode.RecordedExtents == inode.Extents.Count)
+      return;
+    ulong hash = 0;
+    if (to > from)
+    {
+      hash = inode.HashValid && inode.HashEnd == to && inode.Hash != null
+          ? inode.Hash.GetCurrentHashAsUInt64()
+          : HashRange(inode, from, to);
+    }
+    lock (MetaLock)
+    {
+      ThrowIfFailed();
+      if (inode.Name != null)
+      {
+        BeginOperations();
+        if (inode.RecordedExtents < inode.Extents.Count)
+          OpExtents(inode);
+        if (to > from)
+          OpExtend(inode.Id, from, to, hash);
+        var sequence = AppendOperations();
+        inode.LastRecordSequence = sequence;
+        if (to > from)
+        {
+          if (inode.ProtectStart == inode.ProtectEnd)
+            inode.ProtectStart = from;
+          else
+            inode.ProtectStart = Math.Min(inode.ProtectStart, from);
+          inode.ProtectEnd = Math.Max(inode.ProtectEnd, to);
+          inode.LastExtendSequence = sequence;
+        }
+      }
+      inode.RecordedExtents = inode.Extents.Count;
+      inode.JournalLength = to;
+    }
+    ResetHash(inode);
+  }
+
+  /// <summary>Flush(false): records what the file's stream wrote.</summary>
+  internal void RecordFileAfterFlush(ContainerInode inode)
+  {
+    if (inode.Length == inode.JournalLength && inode.RecordedExtents == inode.Extents.Count)
+      return;
+    EnsureJournalSpace();
+    inode.Rw.EnterWriteLock();
+    try
+    {
+      ThrowIfFailed();
+      RecordFile(inode);
+    }
+    finally
+    {
+      inode.Rw.ExitWriteLock();
+    }
+  }
+
+  /// <summary>
+  /// Flush(true): makes the file's data durable together with every record about the file, its name included.
+  /// </summary>
+  /// <remarks>
+  /// The data and the records become durable in one step: an extension claim needs no ordering against its bytes,
+  /// because recovery checks the bytes. When the other files have little unsynced data, that step is one sync of
+  /// the container. Otherwise, the file's unsynced range and the journal group are each written durably by
+  /// themselves, so the sync does not wait for megabytes that a merge has in the page cache.
+  /// </remarks>
+  internal void SyncFile(ContainerInode inode)
+  {
+    EnsureJournalSpace();
+    lock (inode.SyncLock)
+    {
+      long length, start, end, writes, sequence;
+      bool linked;
+      inode.Rw.EnterWriteLock();
+      try
+      {
+        ThrowIfFailed();
+        RecordFile(inode);
+        length = inode.Length;
+        start = inode.DirtyStart;
+        end = inode.DirtyEnd;
+        writes = inode.DirtyWrites;
+        inode.LowWater = length;
+        sequence = inode.LastRecordSequence;
+        linked = inode.Name != null;
+      }
+      finally
+      {
+        inode.Rw.ExitWriteLock();
+      }
+      var dirty = end > start ? end - start : 0;
+      var needJournal = linked && sequence > Volatile.Read(ref DurableSequence);
+      if (dirty == 0 && !needJournal)
+        return;
+      var others = Volatile.Read(ref UnsyncedBytes) - dirty;
+      if (!Device.SupportsWriteThrough || dirty > Options.RangeSyncLimit || others <= Options.WholeSyncThreshold)
+      {
+        SyncAll();
+      }
+      else
+      {
+        if (dirty > 0)
+        {
+          inode.Rw.EnterReadLock();
+          try
+          {
+            RewriteDurably(inode, start, Math.Min(end, inode.Length));
+          }
+          finally
+          {
+            inode.Rw.ExitReadLock();
+          }
+          Interlocked.Add(ref UnsyncedBytes, -dirty);
+        }
+        if (needJournal)
+          SyncJournal(sequence);
+      }
+      PublishSync(inode, length, writes);
+    }
+  }
+
+  /// <summary>Records the file's new durable length after a sync, and a base record for it.</summary>
+  void PublishSync(ContainerInode inode, long length, long writes)
+  {
+    inode.Rw.EnterWriteLock();
+    try
+    {
+      var durable = Math.Min(length, inode.LowWater);
+      if (durable > inode.DurableLength)
+        inode.DurableLength = durable;
+      if (inode.DirtyWrites == writes)
+        inode.ClearDirty();
+      var baseLength = Math.Min(inode.DurableLength, inode.JournalLength);
+      if (baseLength <= inode.PendingBase || Failure != null)
+        return;
+      lock (MetaLock)
+      {
+        if (inode.Name == null || Failure != null || IsDisposed)
+          return;
+        // The base needs no sync of its own: until it is durable, the claims it replaces still verify.
+        BeginOperations();
+        OpLength(JournalOp.Length, inode.Id, baseLength);
+        var sequence = AppendOperations();
+        inode.PendingBase = baseLength;
+        inode.PendingBaseSequence = sequence;
+        inode.LastRecordSequence = sequence;
+      }
+    }
+    finally
+    {
+      inode.Rw.ExitWriteLock();
+    }
+  }
+
+  internal void SetLength(ContainerInode inode, long length)
+  {
+    ArgumentOutOfRangeException.ThrowIfNegative(length);
+    EnsureJournalSpace();
+    inode.Rw.EnterWriteLock();
+    try
+    {
+      ThrowIfFailed();
+      if (length > inode.Length)
+      {
+        Unprotect(inode, inode.Length, length);
+        WriteZeros(inode, inode.Length, length);
+        RecordFile(inode);
+        return;
+      }
+      if (length == inode.Length)
+        return;
+      Truncate(inode, length);
+    }
+    finally
+    {
+      inode.Rw.ExitWriteLock();
+    }
+  }
+
+  /// <summary>Shrinks a file. The caller holds the file's lock exclusively.</summary>
+  void Truncate(ContainerInode inode, long length)
+  {
+    Volatile.Write(ref inode.Length, length);
+    inode.DurableLength = Math.Min(inode.DurableLength, length);
+    inode.LowWater = Math.Min(inode.LowWater, length);
+    if (inode.DirtyEnd > length)
+      inode.DirtyEnd = length;
+    if (inode.DirtyEnd <= inode.DirtyStart)
+      inode.ClearDirty();
+    ResetHash(inode);
+    // The trusted base covers durable bytes only; the rest of the kept bytes get a claim.
+    var baseLength = inode.DurableLength;
+    if (length - baseLength > Options.RangeSyncLimit && inode.Name != null)
+    {
+      // Hashing a long unsynced range costs more than syncing it.
+      Promote(inode);
+      baseLength = inode.DurableLength;
+    }
+    var hash = length > baseLength ? HashRange(inode, baseLength, length) : 0;
+    lock (MetaLock)
+    {
+      ThrowIfFailed();
+      var removed = inode.TrimTo(length);
+      if (inode.Name != null)
+      {
+        BeginOperations();
+        if (inode.RecordedExtents < inode.Extents.Count || removed.Count > 0)
+          OpExtents(inode);
+        OpLength(JournalOp.Truncate, inode.Id, baseLength);
+        if (length > baseLength)
+          OpExtend(inode.Id, baseLength, length, hash);
+        var sequence = AppendOperations();
+        inode.PendingBase = baseLength;
+        inode.PendingBaseSequence = sequence;
+        inode.LastRecordSequence = sequence;
+        if (length > baseLength)
+        {
+          inode.ProtectStart = inode.ProtectStart == inode.ProtectEnd
+              ? baseLength
+              : Math.Min(inode.ProtectStart, baseLength);
+          inode.ProtectEnd = Math.Max(inode.ProtectEnd, length);
+          inode.LastExtendSequence = sequence;
+        }
+      }
+      inode.RecordedExtents = inode.Extents.Count;
+      inode.JournalLength = length;
+      FreeLater(removed);
+    }
+  }
+
+  /// <summary>Closes a stream of the file.</summary>
+  internal void CloseStream(ContainerInode inode, bool writable)
+  {
+    if (IsDisposed)
+      return;
+    inode.Rw.EnterWriteLock();
+    try
+    {
+      lock (MetaLock)
+      {
+        --inode.OpenCount;
+        if (writable)
+          --inode.WriterCount;
+        if (inode.Name == null)
+        {
+          if (inode.OpenCount == 0)
+            ReleaseFile(inode);
+          return;
+        }
+        // A file that nobody writes keeps no spare capacity.
+        if (!writable || inode.WriterCount > 0 || inode.Capacity <= ContainerFormat.AlignUp(inode.Length) ||
+            Failure != null)
+          return;
+        var removed = inode.TrimTo(inode.Length);
+        BeginOperations();
+        OpExtents(inode);
+        inode.LastRecordSequence = AppendOperations();
+        inode.RecordedExtents = inode.Extents.Count;
+        FreeLater(removed);
+      }
+    }
+    finally
+    {
+      inode.Rw.ExitWriteLock();
+    }
+  }
+
+  /// <summary>Frees a deleted file's extents. The caller holds the metadata lock, and no stream has the file.</summary>
+  void ReleaseFile(ContainerInode inode)
+  {
+    FreeLater(inode.Extents);
+    inode.Extents.Clear();
+    inode.ExtentStarts.Clear();
+    inode.Capacity = 0;
+  }
+
+  #endregion
+
+  #region IFileStreamProvider
+
+  public IFileStream CreateFileStream(
+      string path,
+      FileMode mode,
+      FileAccess access,
+      FileShare share,
+      int bufferSize = 4096,
+      FileOptions options = FileOptions.None)
+  {
+    path = ContainerPaths.Normalize(path);
+    if (path.Length == 0)
+      throw new ArgumentException("The path is empty.", nameof(path));
+    var write = (access & FileAccess.Write) != 0;
+    var truncate = false;
+    ContainerInode inode;
+    EnsureJournalSpace();
+    lock (MetaLock)
+    {
+      ThrowIfUnusable();
+      var exists = Names.TryGetValue(path, out inode);
+      if (!exists && Directories.Contains(path))
+        throw new UnauthorizedAccessException($"The path '{path}' is a directory.");
+      switch (mode)
+      {
+        case FileMode.CreateNew:
+          RequireWrite(access, mode);
+          if (exists)
+            throw new IOException($"The file '{path}' already exists.");
+          inode = CreateFile(path);
+          break;
+        case FileMode.Create:
+          RequireWrite(access, mode);
+          if (exists)
+            truncate = true;
+          else
+            inode = CreateFile(path);
+          break;
+        case FileMode.Open:
+          if (!exists)
+            throw new FileNotFoundException($"Could not find file '{path}'.", path);
+          break;
+        case FileMode.OpenOrCreate:
+          if (!exists)
+          {
+            RequireWrite(access, mode);
+            inode = CreateFile(path);
+          }
+          break;
+        case FileMode.Truncate:
+          if (!exists)
+            throw new FileNotFoundException($"Could not find file '{path}'.", path);
+          RequireWrite(access, mode);
+          truncate = true;
+          break;
+        case FileMode.Append:
+          if (access != FileAccess.Write)
+            throw new ArgumentException("FileMode.Append requires FileAccess.Write.", nameof(access));
+          if (!exists)
+            inode = CreateFile(path);
+          break;
+        default:
+          throw new ArgumentOutOfRangeException(nameof(mode), mode, null);
+      }
+      ++inode.OpenCount;
+      if (write)
+        ++inode.WriterCount;
+    }
+    var stream = new SingleFileStream(this, inode, path, access, bufferSize, mode == FileMode.Append);
+    try
+    {
+      if (truncate)
+        stream.SetLength(0);
+      if (mode == FileMode.Append)
+        stream.Seek(0, SeekOrigin.End);
+      return stream;
+    }
+    catch
+    {
+      stream.Dispose();
+      throw;
+    }
+  }
+
+  static void RequireWrite(FileAccess access, FileMode mode)
+  {
+    if ((access & FileAccess.Write) == 0)
+      throw new ArgumentException($"{mode} requires write access.", nameof(access));
+  }
+
+  /// <summary>Creates an empty file. The caller holds the metadata lock.</summary>
+  ContainerInode CreateFile(string path)
+  {
+    for (var parent = ContainerPaths.Parent(path); parent.Length > 0; parent = ContainerPaths.Parent(parent))
+    {
+      if (Names.ContainsKey(parent))
+        throw new IOException($"The path '{parent}' is a file, so '{path}' cannot be created under it.");
+    }
+    var inode = new ContainerInode(Mirror.NextFileId) { Name = path };
+    BeginOperations();
+    OpLink(path, inode.Id);
+    inode.LastRecordSequence = AppendOperations();
+    Names.Add(path, inode);
+    AddParents(path);
+    return inode;
+  }
+
+  void AddParents(string path)
+  {
+    for (var parent = ContainerPaths.Parent(path); parent.Length > 0; parent = ContainerPaths.Parent(parent))
+    {
+      if (!Directories.Add(parent))
+        break;
+    }
+  }
+
+  /// <summary>Takes a name from a file, which is deleted unless streams keep it open. The caller holds the metadata lock.</summary>
+  void DropName(ContainerInode inode)
+  {
+    Names.Remove(inode.Name);
+    inode.Name = null;
+    if (inode.OpenCount == 0)
+      ReleaseFile(inode);
+  }
+
+  public bool FileExists(string path)
+  {
+    path = ContainerPaths.Normalize(path);
+    lock (MetaLock)
+    {
+      ThrowIfDisposed();
+      return Names.ContainsKey(path);
+    }
+  }
+
+  public bool DirectoryExists(string path)
+  {
+    path = ContainerPaths.Normalize(path);
+    lock (MetaLock)
+    {
+      ThrowIfDisposed();
+      return Directories.Contains(path);
+    }
+  }
+
+  public void CreateDirectory(string path)
+  {
+    path = ContainerPaths.Normalize(path);
+    if (path.Length == 0)
+      return;
+    EnsureJournalSpace();
+    lock (MetaLock)
+    {
+      ThrowIfUnusable();
+      if (Directories.Contains(path))
+        return;
+      if (Names.ContainsKey(path))
+        throw new IOException($"The path '{path}' is a file.");
+      BeginOperations();
+      Operations.U8((byte)JournalOp.MakeDirectory);
+      Operations.String(path);
+      AppendOperations();
+      Directories.Add(path);
+      AddParents(path);
+    }
+  }
+
+  /// <summary>
+  /// Makes every completed metadata change durable: one durable write of the open journal group, whatever the
+  /// path. Does nothing when every record is durable already.
+  /// </summary>
+  public void SyncDirectory(string path)
+  {
+    long sequence;
+    lock (MetaLock)
+    {
+      ThrowIfUnusable();
+      sequence = LastSequence;
+    }
+    SyncJournal(sequence);
+  }
+
+  public void DeleteFile(string path)
+  {
+    path = ContainerPaths.Normalize(path);
+    EnsureJournalSpace();
+    lock (MetaLock)
+    {
+      ThrowIfUnusable();
+      if (!Names.TryGetValue(path, out var inode))
+        return;
+      BeginOperations();
+      Operations.U8((byte)JournalOp.Unlink);
+      Operations.String(path);
+      AppendOperations();
+      DropName(inode);
+    }
+  }
+
+  public void DeleteDirectory(string path, bool recursive)
+  {
+    path = ContainerPaths.Normalize(path);
+    EnsureJournalSpace();
+    lock (MetaLock)
+    {
+      ThrowIfUnusable();
+      var files = Names.Values.Where(x => ContainerPaths.IsDescendant(x.Name, path)).ToArray();
+      var directories = Directories.Where(x => ContainerPaths.IsDescendant(x, path)).ToArray();
+      if (!Directories.Contains(path) && files.Length == 0 && directories.Length == 0)
+        return;
+      if (!recursive && (files.Length > 0 || directories.Length > 0))
+        throw new IOException($"The directory '{path}' is not empty.");
+      BeginOperations();
+      Operations.U8((byte)JournalOp.RemoveDirectory);
+      Operations.String(path);
+      Operations.U8(recursive ? (byte)1 : (byte)0);
+      AppendOperations();
+      Directories.Remove(path);
+      foreach (var directory in directories)
+        Directories.Remove(directory);
+      foreach (var file in files)
+        DropName(file);
+    }
+  }
+
+  public string ReadAllText(string path) => Encoding.UTF8.GetString(ReadAllBytes(path));
+
+  public byte[] ReadAllBytes(string path)
+  {
+    path = ContainerPaths.Normalize(path);
+    ContainerInode inode;
+    lock (MetaLock)
+    {
+      ThrowIfUnusable();
+      if (!Names.TryGetValue(path, out inode))
+        throw new FileNotFoundException($"Could not find file '{path}'.", path);
+      ++inode.OpenCount;
+    }
+    try
+    {
+      inode.Rw.EnterReadLock();
+      try
+      {
+        var length = inode.Length;
+        if (length > Array.MaxLength)
+          throw new IOException($"The file '{path}' is too large to read into one array.");
+        var bytes = new byte[length];
+        if (length > 0)
+          ReadRange(inode, 0, bytes);
+        return bytes;
+      }
+      finally
+      {
+        inode.Rw.ExitReadLock();
+      }
+    }
+    finally
+    {
+      CloseStream(inode, writable: false);
+    }
+  }
+
+  public void Replace(string sourceFileName, string destinationFileName, string destinationBackupFileName)
+  {
+    var source = ContainerPaths.Normalize(sourceFileName);
+    var destination = ContainerPaths.Normalize(destinationFileName);
+    var backup = destinationBackupFileName == null ? null : ContainerPaths.Normalize(destinationBackupFileName);
+    EnsureJournalSpace();
+    lock (MetaLock)
+    {
+      ThrowIfUnusable();
+      if (!Names.TryGetValue(source, out var file))
+        throw new FileNotFoundException($"Could not find file '{source}'.", source);
+      if (source == destination)
+        return;
+      Names.TryGetValue(destination, out var replaced);
+      ContainerInode oldBackup = null;
+      if (backup != null && replaced != null && backup != destination)
+        Names.TryGetValue(backup, out oldBackup);
+      // One record holds the whole replacement, so a crash leaves all of it or none.
+      BeginOperations();
+      if (backup != null && replaced != null && backup != destination)
+        OpLink(backup, replaced.Id);
+      OpLink(destination, file.Id);
+      AppendOperations();
+      if (oldBackup != null && oldBackup != file)
+        DropName(oldBackup);
+      if (backup != null && replaced != null && backup != destination)
+      {
+        Names.Remove(destination);
+        replaced.Name = backup;
+        Names[backup] = replaced;
+        AddParents(backup);
+      }
+      else if (replaced != null)
+      {
+        DropName(replaced);
+      }
+      Names.Remove(source);
+      file.Name = destination;
+      Names[destination] = file;
+      AddParents(destination);
+    }
+  }
+
+  public void MoveFile(string sourcePath, string destinationPath)
+  {
+    var source = ContainerPaths.Normalize(sourcePath);
+    var destination = ContainerPaths.Normalize(destinationPath);
+    EnsureJournalSpace();
+    lock (MetaLock)
+    {
+      ThrowIfUnusable();
+      if (!Names.TryGetValue(source, out var file))
+        throw new FileNotFoundException($"Could not find file '{source}'.", source);
+      if (Names.ContainsKey(destination))
+        throw new IOException($"The file '{destination}' already exists.");
+      BeginOperations();
+      OpLink(destination, file.Id);
+      AppendOperations();
+      Names.Remove(source);
+      file.Name = destination;
+      Names[destination] = file;
+      AddParents(destination);
+    }
+  }
+
+  public DurableFileWriter GetDurableFileWriter() => new(this);
+
+  public IReadOnlyList<string> GetDirectories(string path)
+  {
+    path = ContainerPaths.Normalize(path);
+    lock (MetaLock)
+    {
+      ThrowIfDisposed();
+      return Directories.Where(x => ContainerPaths.Parent(x) == path).ToArray();
+    }
+  }
+
+  public IReadOnlyList<string> GetFiles(string path)
+  {
+    path = ContainerPaths.Normalize(path);
+    lock (MetaLock)
+    {
+      ThrowIfDisposed();
+      return Names.Keys.Where(x => ContainerPaths.Parent(x) == path).ToArray();
+    }
+  }
+
+  public string CombinePaths(string path1, string path2) => ContainerPaths.Normalize(Path.Combine(path1, path2));
+
+  #endregion
+
+  #region Lifetime and diagnostics
+
+  void Fail(Exception error)
+  {
+    if (Failure == null)
+      Failure = error;
+  }
+
+  void ThrowIfFailed()
+  {
+    var failure = Failure;
+    if (failure != null)
+      throw new IOException(
+          $"An earlier write or sync of the single-file container '{Device.Path}' failed. Reopen the container.",
+          failure);
+  }
+
+  void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(IsDisposed, this);
+
+  void ThrowIfUnusable()
+  {
+    ThrowIfDisposed();
+    ThrowIfFailed();
+  }
+
+  internal void ThrowIfClosed() => ThrowIfDisposed();
+
+  internal bool IsClosed => IsDisposed;
+
+  /// <summary>
+  /// Makes everything durable, records a clean close, and releases the container's lock. Streams that are still
+  /// open lose their unflushed buffers.
+  /// </summary>
+  /// <remarks>
+  /// A session that changed no metadata writes nothing. Otherwise the close syncs the container once and writes
+  /// a close record behind trusted lengths for every file, so the next open replays the journal without reading
+  /// any file data.
+  /// </remarks>
+  public void Dispose()
+  {
+    if (IsDisposed)
+      return;
+    try
+    {
+      if (Failure == null && Volatile.Read(ref LastSequence) > SessionStartSequence)
+      {
+        SyncAll();
+        lock (SyncGate)
+        {
+          lock (MetaLock)
+          {
+            // Every byte is durable now, so every length becomes a trusted base, which ends every claim.
+            BeginOperations();
+            foreach (var inode in Names.Values)
+            {
+              if (inode.RecordedExtents < inode.Extents.Count)
+                OpExtents(inode);
+              if (inode.Length > inode.PendingBase || inode.JournalLength != inode.Length ||
+                  inode.ProtectEnd > inode.ProtectStart)
+                OpLength(JournalOp.Length, inode.Id, inode.Length);
+              inode.RecordedExtents = inode.Extents.Count;
+              if (Operations.Length > ContainerFormat.MaximumRecordSize / 2)
+              {
+                AppendOperations();
+                BeginOperations();
+              }
+            }
+            if (Operations.Length > 0)
+              AppendOperations();
+            BeginOperations();
+            Operations.U8((byte)JournalOp.Close);
+            AppendOperations();
+            var group = SealGroup();
+            if (group != null)
+            {
+              WriteGroupDurably(group);
+              MarkDurable(group.LastSequence);
+            }
+          }
+        }
+      }
+    }
+    finally
+    {
+      IsDisposed = true;
+      Device.Dispose();
+    }
+  }
+
+  /// <summary>The number of checkpoints this provider wrote.</summary>
+  internal int CheckpointCount { get; private set; }
+
+  internal long Generation
+  {
+    get
+    {
+      lock (MetaLock)
+        return Header.Generation;
+    }
+  }
+
+  /// <summary>The end of the used part of the container.</summary>
+  internal long UsedEnd
+  {
+    get
+    {
+      lock (MetaLock)
+        return Allocator.End;
+    }
+  }
+
+  internal long FreeBytes
+  {
+    get
+    {
+      lock (MetaLock)
+        return Allocator.FreeBytes;
+    }
+  }
+
+  internal int PendingFreeCount
+  {
+    get
+    {
+      lock (MetaLock)
+        return PendingFrees.Count;
+    }
+  }
+
+  internal long ContainerLength => Device.Length;
+
+  /// <summary>Writes a checkpoint now.</summary>
+  internal void Checkpoint()
+  {
+    lock (SyncGate)
+    {
+      lock (MetaLock)
+      {
+        ThrowIfUnusable();
+        CheckpointWanted = true;
+      }
+      CheckpointIfWanted();
+    }
+  }
+
+  /// <summary>Returns the extents of a file, for tests.</summary>
+  internal IReadOnlyList<Extent> GetExtents(string path)
+  {
+    path = ContainerPaths.Normalize(path);
+    lock (MetaLock)
+      return Names[path].Extents.ToArray();
+  }
+
+  /// <summary>
+  /// Checks that the mirror of the journal agrees with the live file table for every file that no stream is
+  /// writing, for tests.
+  /// </summary>
+  internal void CheckConsistency()
+  {
+    lock (MetaLock)
+    {
+      if (Mirror.Names.Count != Names.Count)
+        throw new InvalidOperationException("The journal and the live file table name different files.");
+      foreach (var (name, inode) in Names)
+      {
+        if (!Mirror.Names.TryGetValue(name, out var file) || file.Id != inode.Id)
+          throw new InvalidOperationException($"The journal has another file for '{name}'.");
+        if (inode.RecordedExtents == inode.Extents.Count && !file.Extents.SequenceEqual(inode.Extents))
+          throw new InvalidOperationException($"The journal has other extents for '{name}'.");
+      }
+      if (!Mirror.Directories.SetEquals(Directories))
+        throw new InvalidOperationException("The journal and the live file table have different directories.");
+    }
+  }
+
+  #endregion
+}

@@ -1,0 +1,57 @@
+namespace ZoneTree.AbstractFileStream.SingleFile;
+
+/// <summary>
+/// Options of a single-file container. They apply to an open container: the format records none of them, so a
+/// container opens with any values.
+/// </summary>
+public sealed class SingleFileOptions
+{
+  /// <summary>
+  /// The largest extent a file gets in one allocation, in bytes; a multiple of 4096. A growing file gets extents
+  /// that double with its size up to this one, and grows the last extent in place when the space after it is free,
+  /// so a large file stays mostly contiguous. The default is 4 MiB.
+  /// </summary>
+  public long MaximumExtentSize { get; set; } = 4L * 1024 * 1024;
+
+  /// <summary>
+  /// The size of the journal region of a new container, in bytes. A full journal triggers a checkpoint, which
+  /// writes the file table and starts the journal over. The default is 8 MiB.
+  /// </summary>
+  public long JournalSize { get; set; } = 8L * 1024 * 1024;
+
+  /// <summary>
+  /// The largest amount of unsynced data of one file that a sync writes back by itself, in bytes. A sync of a file
+  /// with more unsynced data, or a sync where the other files have little unsynced data, syncs the whole container
+  /// file instead. The default is 1 MiB.
+  /// </summary>
+  public long RangeSyncLimit { get; set; } = 1024 * 1024;
+
+  /// <summary>
+  /// Below this amount of unsynced data in other files, in bytes, a sync of one file syncs the whole container in
+  /// one step, because one sync then costs less than two durable writes. A negative value never syncs the whole
+  /// container for this reason. The default is 256 KiB.
+  /// </summary>
+  public long WholeSyncThreshold { get; set; } = 256 * 1024;
+
+  /// <summary>
+  /// The container file is truncated when its free tail reaches this size, in bytes. The default is 16 MiB.
+  /// </summary>
+  public long TruncateThreshold { get; set; } = 16L * 1024 * 1024;
+
+  internal void Validate()
+  {
+    if (MaximumExtentSize < ContainerFormat.BlockSize || !ContainerFormat.IsAligned(MaximumExtentSize))
+      throw new ArgumentOutOfRangeException(nameof(MaximumExtentSize), MaximumExtentSize,
+          "The maximum extent size must be a positive multiple of 4096.");
+    if (JournalSize < 16 * ContainerFormat.BlockSize || !ContainerFormat.IsAligned(JournalSize) ||
+        JournalSize > int.MaxValue / 2)
+      throw new ArgumentOutOfRangeException(nameof(JournalSize), JournalSize,
+          "The journal size must be a multiple of 4096 from 64 KiB to 1 GiB.");
+    if (RangeSyncLimit < 0)
+      throw new ArgumentOutOfRangeException(nameof(RangeSyncLimit), RangeSyncLimit, null);
+    if (TruncateThreshold < ContainerFormat.BlockSize)
+      throw new ArgumentOutOfRangeException(nameof(TruncateThreshold), TruncateThreshold, null);
+  }
+
+  internal SingleFileOptions Clone() => (SingleFileOptions)MemberwiseClone();
+}
