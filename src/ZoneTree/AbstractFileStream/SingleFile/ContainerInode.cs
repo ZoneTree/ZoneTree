@@ -7,11 +7,16 @@ namespace ZoneTree.AbstractFileStream.SingleFile;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Locks: <see cref="Rw"/> guards the extents and the lengths against the file's own I/O. Reads and the durable
-/// rewrite of a sync take it shared; writes, truncation and journal records of the file take it exclusive. The
-/// provider's metadata lock guards the name, the open counts and every change of the extent list, so a change of
-/// the extent list holds both. <see cref="SyncLock"/> serializes the disk syncs of the file. The order is
-/// <see cref="SyncLock"/>, then <see cref="Rw"/>, then the provider's sync gate, then its metadata lock.
+/// Locks: <see cref="Rw"/> guards the extents and the lengths against the file's own writes. The durable rewrite of
+/// a sync takes it shared; writes, truncation and journal records of the file take it exclusive. The provider's
+/// metadata lock guards the name, the open counts and every change of the extent map, so a change of the map holds
+/// both. <see cref="SyncLock"/> serializes the disk syncs of the file. The order is <see cref="SyncLock"/>, then
+/// <see cref="Rw"/>, then the provider's sync gate, then its metadata lock.
+/// </para>
+/// <para>
+/// Reads take no lock. They read <see cref="LayoutVersion"/>, then <see cref="Length"/>, then <see cref="Map"/>,
+/// and read again when a truncation changed the version meanwhile: the extents a truncation frees are reused only
+/// after the version changed and a sync made the release durable, so a read never returns another file's bytes.
 /// </para>
 /// <para>
 /// Lengths: <see cref="DurableLength"/> &lt;= <see cref="Length"/>. The journal describes the file up to
@@ -34,15 +39,16 @@ internal sealed class ContainerInode
 
   public readonly object SyncLock = new();
 
-  public readonly List<Extent> Extents = new();
+  /// <summary>The extents. Replaced, never changed below its count, so readers use it without a lock.</summary>
+  public ExtentMap Map = ExtentMap.Empty;
 
-  // The logical offset where each extent starts.
-  public readonly List<long> ExtentStarts = new();
-
-  public long Capacity;
+  /// <summary>Changes before a truncation frees extents, so that a read that overlaps it reads again.</summary>
+  public int LayoutVersion;
 
   /// <summary>How many leading extents the journal has, unchanged.</summary>
   public int RecordedExtents;
+
+  public long Capacity => Map.Capacity;
 
   /// <summary>The length of the data in the operating system. Written under <see cref="Rw"/>, read without.</summary>
   public long Length;
@@ -57,6 +63,9 @@ internal sealed class ContainerInode
   public long PendingBase;
 
   public long PendingBaseSequence;
+
+  /// <summary>A durable length that the journal does not have yet: the file's next record carries it.</summary>
+  public long UnrecordedBase;
 
   public long ProtectStart;
 
@@ -87,6 +96,11 @@ internal sealed class ContainerInode
 
   public int OpenCount;
 
+  /// <summary>Mappings of the file's first bytes that are alive, and the longest one.</summary>
+  public int MapCount;
+
+  public long MappedLength;
+
   public int WriterCount;
 
   public ContainerInode(long id)
@@ -98,65 +112,36 @@ internal sealed class ContainerInode
 
   public void AddExtent(Extent extent)
   {
-    if (Extents.Count > 0 && Extents[^1].End == extent.Offset)
-    {
-      // The last extent grows in place, so the journal must record it again.
-      Extents[^1] = new Extent(Extents[^1].Offset, Extents[^1].Length + extent.Length);
-      RecordedExtents = Math.Min(RecordedExtents, Extents.Count - 1);
-    }
-    else
-    {
-      ExtentStarts.Add(Capacity);
-      Extents.Add(extent);
-    }
-    Capacity += extent.Length;
+    var count = Map.Count;
+    var map = Map.Add(extent);
+    // An extent that grows in place must be recorded again.
+    if (map.Count == count)
+      RecordedExtents = Math.Min(RecordedExtents, count - 1);
+    Volatile.Write(ref Map, map);
   }
 
   /// <summary>Removes the extents past the length, rounded up to a block, and returns them.</summary>
   public List<Extent> TrimTo(long length)
   {
-    var keep = ContainerFormat.AlignUp(length);
     var removed = new List<Extent>();
-    while (Extents.Count > 0)
-    {
-      var last = Extents.Count - 1;
-      var start = ExtentStarts[last];
-      var extent = Extents[last];
-      if (start >= keep)
-      {
-        removed.Add(extent);
-        Extents.RemoveAt(last);
-        ExtentStarts.RemoveAt(last);
-        Capacity -= extent.Length;
-        RecordedExtents = Math.Min(RecordedExtents, last);
-        continue;
-      }
-      var used = keep - start;
-      if (used < extent.Length)
-      {
-        removed.Add(new Extent(extent.Offset + used, extent.Length - used));
-        Extents[last] = new Extent(extent.Offset, used);
-        Capacity -= extent.Length - used;
-        RecordedExtents = Math.Min(RecordedExtents, last);
-      }
-      break;
-    }
+    var map = Map.TrimTo(length, removed);
+    if (removed.Count == 0)
+      return removed;
+    // Readers in flight read again; the version changes before the freed extents can be reused.
+    Interlocked.Increment(ref LayoutVersion);
+    var kept = map.Count;
+    // A last kept extent that got shorter must be recorded again.
+    var shortened = kept > 0 && Map[kept - 1] != map[kept - 1];
+    RecordedExtents = Math.Min(RecordedExtents, shortened ? kept - 1 : kept);
+    Volatile.Write(ref Map, map);
     return removed;
   }
 
-  /// <summary>Finds the extent that holds the logical offset, which must be below the capacity.</summary>
-  public int FindExtent(long offset)
+  public void ClearExtents()
   {
-    int low = 0, high = ExtentStarts.Count - 1;
-    while (low < high)
-    {
-      var middle = (low + high + 1) >> 1;
-      if (ExtentStarts[middle] <= offset)
-        low = middle;
-      else
-        high = middle - 1;
-    }
-    return low;
+    Interlocked.Increment(ref LayoutVersion);
+    RecordedExtents = 0;
+    Volatile.Write(ref Map, ExtentMap.Empty);
   }
 
   public void MarkDirty(long start, long end)

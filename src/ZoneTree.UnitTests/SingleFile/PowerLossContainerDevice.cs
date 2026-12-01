@@ -202,6 +202,22 @@ internal sealed class PowerLossContainerDevice : IContainerDevice
     }
   }
 
+  public int ReserveCount { get; private set; }
+
+  /// <summary>Like <c>fallocate</c>: extends the file with zeros, which a sync makes durable.</summary>
+  public void Reserve(long length)
+  {
+    lock (SyncRoot)
+    {
+      ++ReserveCount;
+      if (length > liveLength)
+        SetLength(length);
+    }
+  }
+
+  /// <summary>An array cannot be mapped: the provider writes through it instead.</summary>
+  public ZoneTree.AbstractFileStream.FileMapping Map(long offset, int length, Action release) => null;
+
   public void Dispose()
   {
     lock (SyncRoot)

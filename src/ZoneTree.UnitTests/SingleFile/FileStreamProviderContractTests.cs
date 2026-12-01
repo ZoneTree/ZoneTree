@@ -449,6 +449,7 @@ internal static class SingleFileTestOptions
     MaximumExtentSize = 64 * 1024,
     JournalSize = 64 * 1024,
     TruncateThreshold = 64 * 1024,
+    MaximumPreallocation = 64 * 1024,
   };
 
   /// <summary>

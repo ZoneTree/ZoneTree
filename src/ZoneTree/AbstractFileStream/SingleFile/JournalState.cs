@@ -58,13 +58,15 @@ internal sealed class JournalState
   public long NextFileId = 1;
 
   /// <summary>Applies the operations of a record whose checksum passed.</summary>
+  /// <returns>Whether the record ends with <see cref="JournalOp.Close"/>.</returns>
   /// <exception cref="FormatException">The operations are malformed or contradict the state.</exception>
-  public void Apply(ReadOnlySpan<byte> operations)
+  public bool Apply(ReadOnlySpan<byte> operations)
   {
     var reader = new ContainerReader(operations);
+    var op = default(JournalOp);
     while (!reader.AtEnd)
     {
-      var op = (JournalOp)reader.U8();
+      op = (JournalOp)reader.U8();
       switch (op)
       {
         case JournalOp.GroupStart:
@@ -139,6 +141,7 @@ internal sealed class JournalState
           throw new FormatException($"Unknown journal operation {(byte)op}.");
       }
     }
+    return op == JournalOp.Close;
   }
 
   MirrorFile Get(long id)
@@ -241,8 +244,8 @@ internal sealed class JournalState
   /// </summary>
   /// <remarks>
   /// <para>
-  /// Records form groups. A group starts at a block boundary with a <see cref="JournalOp.GroupStart"/> record, and its
-  /// records follow one another without gaps. One sync makes a group durable, and the next group starts only after
+  /// Records form groups. A group starts at a block boundary with a record whose first operation is
+  /// <see cref="JournalOp.GroupStart"/>, and its records follow one another without gaps. One sync makes a group durable, and the next group starts only after
   /// that sync begins. Replay applies records while each is valid and has the next sequence number, and moves to the
   /// next block boundary only for the start of the next group. It stops at the first record it cannot take, so it
   /// applies a prefix of the records: a torn group loses its unsynced tail, never a record in the middle. The
@@ -282,14 +285,13 @@ internal sealed class JournalState
         }
         try
         {
-          Apply(operations);
+          endsWithClose = Apply(operations);
         }
         catch (Exception e) when (e is FormatException or ArgumentException)
         {
           throw new SingleFileCorruptionException(
               $"The single-file container '{path}' is damaged: journal record {sequence} is invalid.", e);
         }
-        endsWithClose = operations.Length == 1 && (JournalOp)operations[0] == JournalOp.Close;
         ++count;
         ++expected;
         position += length;

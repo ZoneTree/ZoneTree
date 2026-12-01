@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
@@ -38,6 +39,8 @@ internal sealed unsafe class LocalContainerDevice : IContainerDevice
 
   volatile bool CanDataSync;
 
+  volatile bool CanAllocate;
+
   public string Path { get; }
 
   LocalContainerDevice(string path, SafeFileHandle handle)
@@ -47,6 +50,7 @@ internal sealed unsafe class LocalContainerDevice : IContainerDevice
     Stream = new FileStream(handle, FileAccess.ReadWrite, bufferSize: 0);
     CanWriteThrough = OperatingSystem.IsLinux();
     CanDataSync = OperatingSystem.IsLinux();
+    CanAllocate = OperatingSystem.IsLinux();
   }
 
   /// <summary>
@@ -169,6 +173,50 @@ internal sealed unsafe class LocalContainerDevice : IContainerDevice
     Stream.SetLength(length);
   }
 
+  /// <summary>
+  /// <c>fallocate</c> on Linux. The new blocks are unwritten extents: the first write converts them after its data is
+  /// on the disk, which needs no ordering against other data, unlike a write that allocates.
+  /// </summary>
+  public void Reserve(long length)
+  {
+    if (!CanAllocate)
+      return;
+    var current = Length;
+    if (length <= current)
+      return;
+    try
+    {
+      while (FAllocate(Handle, 0, current, length - current) != 0)
+      {
+        var error = Marshal.GetLastPInvokeError();
+        if (error == Interrupted)
+          continue;
+        // The file system cannot preallocate, or the disk is full: writes allocate as they go, and fail when full.
+        CanAllocate = error != NotSupported && error != NotImplemented;
+        return;
+      }
+    }
+    catch (Exception e) when (e is EntryPointNotFoundException or DllNotFoundException)
+    {
+      CanAllocate = false;
+    }
+  }
+
+  public FileMapping Map(long offset, int length, Action release)
+  {
+    var file = MemoryMappedFile.CreateFromFile(
+        Stream, null, 0, MemoryMappedFileAccess.ReadWrite, HandleInheritability.None, leaveOpen: true);
+    try
+    {
+      return new FileMapping(file, file.CreateViewAccessor(offset, length, MemoryMappedFileAccess.ReadWrite), release);
+    }
+    catch
+    {
+      file.Dispose();
+      throw;
+    }
+  }
+
   public void Dispose()
   {
     Stream.Dispose();
@@ -186,6 +234,10 @@ internal sealed unsafe class LocalContainerDevice : IContainerDevice
   [DllImport("libc", EntryPoint = "fdatasync", SetLastError = true)]
   [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
   static extern int FDataSync(SafeFileHandle handle);
+
+  [DllImport("libc", EntryPoint = "fallocate", SetLastError = true)]
+  [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+  static extern int FAllocate(SafeFileHandle handle, int mode, long offset, long length);
 
   [DllImport("libc", EntryPoint = "pwritev2", SetLastError = true)]
   [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]

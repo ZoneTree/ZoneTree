@@ -164,6 +164,47 @@ public sealed class SingleFileContainerTests
   }
 
   [Test]
+  public void AMappedPrefixMovesToOneExtentAndWritesThrough()
+  {
+    var directory = Path.Combine(Path.GetTempPath(), "zt-single-" + Guid.NewGuid().ToString("N"));
+    try
+    {
+      var path = Path.Combine(directory, "mapped.ztdb");
+      var expected = Pattern(300_000, 3);
+      using (var provider = SingleFileStreamProvider.Open(path, SingleFileTestOptions.Small()))
+      {
+        // A small first extent with another file right behind it, so the file grows into a second extent.
+        WriteFile(provider, "tail", Pattern(4000, 1));
+        WriteFile(provider, "neighbor", Pattern(10_000, 2));
+        using var stream = provider.CreateFileStream("tail", FileMode.Open, FileAccess.ReadWrite, FileShare.None, 0);
+        stream.Position = 4000;
+        stream.Write(new byte[expected.Length - 4000]);
+        stream.Flush(true);
+        Assert.That(provider.GetExtents("tail"), Has.Count.GreaterThan(1));
+        var mapping = ((IMappableFileStream)stream).MapPrefix(expected.Length);
+        Assert.That(mapping, Is.Not.Null);
+        Assert.That(provider.GetExtents("tail"), Has.Count.EqualTo(1));
+        mapping.View.WriteArray(0, expected, 0, expected.Length);
+        stream.Flush(true);
+        Assert.Throws<IOException>(() => stream.SetLength(100));
+        mapping.View.Dispose();
+        mapping.File.Dispose();
+        mapping.Released();
+        Assert.That(provider.ReadAllBytes("tail"), Is.EqualTo(expected));
+        provider.CheckConsistency();
+      }
+      using var reopened = SingleFileStreamProvider.Open(path, SingleFileTestOptions.Small());
+      Assert.That(reopened.ReadAllBytes("tail"), Is.EqualTo(expected));
+      Assert.That(reopened.ReadAllBytes("neighbor"), Is.EqualTo(Pattern(10_000, 2)));
+      reopened.CheckConsistency();
+    }
+    finally
+    {
+      Directory.Delete(directory, true);
+    }
+  }
+
+  [Test]
   public void OpeningAMissingContainerWithoutCreateFails()
   {
     Assert.Throws<FileNotFoundException>(() =>

@@ -16,7 +16,7 @@ namespace ZoneTree.AbstractFileStream.SingleFile;
 /// <see cref="FileStream"/>, is for one thread at a time.
 /// </para>
 /// </remarks>
-internal sealed class SingleFileStream : Stream, IFileStream
+internal sealed class SingleFileStream : Stream, IFileStream, IMappableFileStream
 {
   readonly SingleFileStreamProvider Provider;
 
@@ -298,6 +298,13 @@ internal sealed class SingleFileStream : Stream, IFileStream
   }
 
   public Stream ToStream() => this;
+
+  FileMapping IMappableFileStream.MapPrefix(int length)
+  {
+    ThrowIfDisposed();
+    FlushWriteBuffer();
+    return Provider.MapPrefix(Inode, length);
+  }
 
   protected override void Dispose(bool disposing)
   {

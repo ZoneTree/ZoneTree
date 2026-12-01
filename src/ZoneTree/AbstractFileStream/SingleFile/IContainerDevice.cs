@@ -40,4 +40,17 @@ internal interface IContainerDevice : IDisposable
 
   /// <summary>Truncates or extends the file. Bytes added by an extension read as zeros.</summary>
   void SetLength(long length);
+
+  /// <summary>
+  /// Allocates the file's blocks up to the length, extending the file when it is shorter; bytes added read as zeros.
+  /// A hint: writes into reserved space change no file size and allocate no blocks, so a sync of other data waits
+  /// for no metadata of theirs. A device may ignore it.
+  /// </summary>
+  void Reserve(long length);
+
+  /// <summary>
+  /// Maps a range of the file for reading and writing, or returns null when the device cannot map. The range lies
+  /// within the file.
+  /// </summary>
+  FileMapping Map(long offset, int length, Action release);
 }

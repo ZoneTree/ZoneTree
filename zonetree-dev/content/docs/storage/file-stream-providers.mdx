@@ -36,6 +36,7 @@ Pass the provider to the `ZoneTreeFactory` constructor. `SetDataDirectory()` cho
 | --- | --- | --- | --- |
 | Default / `LocalFileStreamProvider` | Local filesystem. | Files outlive the tree and process when retained by the underlying storage. | Persistent application data. |
 | `InMemoryFileStreamProvider` | Process memory. | Files remain while the same provider instance retains them. | Tests, temporary indexes, replayable jobs. |
+| `SingleFileStreamProvider` | One container file on the local filesystem. | Like local files; the whole tree, or several trees, is one file. | Applications that want a database to be one file. |
 | Custom `IFileStreamProvider` | Defined by the application. | Defined by its persistence and replacement semantics. | Specialized storage or fault-injection harnesses. |
 
 ## Use the default local provider
@@ -57,6 +58,41 @@ if (tree.TryGet(42, out var name))
 ```
 
 The default provider delegates to local file and stream APIs. Whether an acknowledged write survives a particular failure also depends on the [WAL mode](../durability/wal-modes.mdx), flush behavior, and storage device. A local path alone does not define the recovery guarantee.
+
+## Keep trees in one file
+
+`SingleFileStreamProvider` keeps every file of one or more trees inside one container file, which it holds with
+an exclusive lock until it is disposed. Give each tree its own data directory inside the container:
+
+```csharp
+using ZoneTree;
+using ZoneTree.AbstractFileStream.SingleFile;
+
+using var container = SingleFileStreamProvider.Open("app.ztdb");
+using (var tree = new ZoneTreeFactory<int, string>(container)
+    .SetDataDirectory("data")
+    .OpenOrCreate())
+{
+  tree.Upsert(42, "Ada");
+}
+```
+
+Dispose the trees before the container. A second process that opens the container fails at once.
+
+- **Crash safety.** Each metadata operation (create, delete, rename, replace, directories, extents, lengths) is
+  one checksummed journal record, so after a crash it happened completely or not at all. Records reach the
+  operating system before an operation returns, so a crash of the process loses nothing a local disk would keep.
+  `SyncDirectory` makes every completed operation durable, and `Flush(true)` makes a file's data durable together
+  with its length and name. After a power loss, a file never shows bytes it did not write: an appended length is
+  trusted only while the appended bytes match the hash its journal record holds.
+- **Cost of a sync.** One physical file means one sync can wait for other files' unsynced data. When other files
+  have much of it, a sync of a small file instead writes that file's range and the journal durably by themselves
+  (`RWF_DSYNC` on Linux), and the container preallocates its space so such writes need no file system metadata.
+- **Free space.** Space of deleted and truncated files is reused once their release is durable, and the file
+  shrinks when its free tail grows past `SingleFileOptions.TruncateThreshold`. Live data is not relocated: copy
+  the trees into a new container to compact one.
+- **Limits.** One process at a time; `FileShare` is not enforced between streams of the same provider; buffered
+  writes of all files serialize in the kernel on the container's one inode.
 
 ## RAM-backed files and provider lifetime
 

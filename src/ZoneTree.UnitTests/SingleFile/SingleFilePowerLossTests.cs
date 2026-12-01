@@ -477,8 +477,13 @@ public sealed class SingleFilePowerLossTests
     first.Flush(true);
     device.AfterDurableChange = null;
     Assert.That(done, Is.True);
+    // The file's next record carries the base of that sync; the other stream's claim must outlive it.
+    first.Position = 30 * FrameSize;
+    for (var i = 30; i < 40; ++i)
+      first.Write(Frame(1, i, 1));
+    first.Flush();
     using var reopened = Open(device.SimulateProcessCrash());
-    Assert.That(ReadFrames(reopened, "a", 1), Has.Length.EqualTo(30));
+    Assert.That(ReadFrames(reopened, "a", 1), Has.Length.EqualTo(40));
   }
 
   [TestCase("whole")]
@@ -571,6 +576,47 @@ public sealed class SingleFilePowerLossTests
           Assert.That(bytes.AsSpan(frame * FrameSize, FrameSize).ToArray(), Is.EqualTo(Frame(1, frame, 1)), $"image {i} frame {frame}");
       }
     }
+  }
+
+  [Test]
+  public void ReadsRetryWhenATruncationOverlapsThem()
+  {
+    Mode = "whole";
+    var device = SingleFileTestOptions.Device(Mode);
+    using var provider = Open(device);
+    Fill(provider, "a", 1, 64, 1);
+    var stop = 0;
+    var failures = 0;
+    var readers = Enumerable.Range(0, 4).Select(i => Task.Run(() =>
+    {
+      using var reader = provider.CreateFileStream("a", FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 0);
+      var buffer = new byte[FrameSize];
+      var random = new Random(i);
+      while (Volatile.Read(ref stop) == 0)
+      {
+        reader.Position = random.Next(64) * FrameSize;
+        var read = reader.Read(buffer);
+        // A frame is whole and its own, or past the end of the file at that moment.
+        if (read == FrameSize && BinaryPrimitives.ReadInt64LittleEndian(buffer) != 1)
+          Interlocked.Increment(ref failures);
+      }
+    })).ToArray();
+    using (var writer = provider.CreateFileStream("a", FileMode.Open, FileAccess.Write, FileShare.ReadWrite))
+    {
+      for (var round = 0; round < 200; ++round)
+      {
+        writer.SetLength(4 * FrameSize);
+        // Another file takes the freed blocks once the truncation is durable.
+        Fill(provider, $"other{round % 3}", 2, 30, round);
+        writer.Position = 4 * FrameSize;
+        for (var i = 4; i < 64; ++i)
+          writer.Write(Frame(1, i, round));
+        writer.Flush();
+      }
+    }
+    Volatile.Write(ref stop, 1);
+    Task.WaitAll(readers);
+    Assert.That(failures, Is.Zero);
   }
 
   [Test]

@@ -20,7 +20,10 @@ internal readonly record struct ExtendEntry(long From, long To, ulong Hash);
 /// <summary>The kinds of operations in a journal record.</summary>
 internal enum JournalOp : byte
 {
-  /// <summary>Starts a group of records that one sync makes durable. Always the first record at a block boundary.</summary>
+  /// <summary>
+  /// Starts a group of records that one sync makes durable: the first operation of the first record of a group, at a
+  /// block boundary.
+  /// </summary>
   GroupStart = 1,
 
   /// <summary>Binds a name to a file, replacing a file of that name and dropping the file's previous name.</summary>

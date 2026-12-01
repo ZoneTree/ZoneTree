@@ -95,6 +95,9 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
   // Bytes written to the device and not yet covered by a sync: an estimate that chooses the sync path.
   long UnsyncedBytes;
 
+  // The end of the space the device holds allocated, and whether reserving more still works.
+  long ReservedEnd;
+
   volatile Exception Failure;
 
   volatile bool IsDisposed;
@@ -264,7 +267,8 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
         CheckpointWanted = true;
     }
     SessionStartSequence = LastSequence;
-    TruncateFreeTail(force: false);
+    ReservedEnd = Device.Length;
+    TruncateFreeTail();
   }
 
   /// <summary>Extends the base length of a file over the claims whose bytes still match.</summary>
@@ -323,14 +327,8 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
 
   void AddLiveFile(MirrorFile file, long length)
   {
-    var inode = new ContainerInode(file.Id) { Name = file.Name };
-    foreach (var extent in file.Extents)
-    {
-      inode.ExtentStarts.Add(inode.Capacity);
-      inode.Extents.Add(extent);
-      inode.Capacity += extent.Length;
-    }
-    inode.RecordedExtents = inode.Extents.Count;
+    var inode = new ContainerInode(file.Id) { Name = file.Name, Map = ExtentMap.From(file.Extents) };
+    inode.RecordedExtents = inode.Map.Count;
     inode.Length = length;
     inode.DurableLength = length;
     inode.JournalLength = length;
@@ -382,6 +380,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
     SessionStartSequence = 0;
     GroupOffset = 0;
     NextGroupNumber = 0;
+    ReservedEnd = Device.Length;
   }
 
   #endregion
@@ -402,14 +401,15 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
   void OpExtents(ContainerInode inode)
   {
     var keep = inode.RecordedExtents;
+    var map = inode.Map;
     Operations.U8((byte)JournalOp.Extents);
     Operations.I64(inode.Id);
     Operations.I32(keep);
-    Operations.I32(inode.Extents.Count - keep);
-    for (var i = keep; i < inode.Extents.Count; ++i)
+    Operations.I32(map.Count - keep);
+    for (var i = keep; i < map.Count; ++i)
     {
-      Operations.I64(inode.Extents[i].Offset);
-      Operations.I64(inode.Extents[i].Length);
+      Operations.I64(map[i].Offset);
+      Operations.I64(map[i].Length);
     }
   }
 
@@ -429,36 +429,23 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
     Operations.U64(hash);
   }
 
+  const int GroupStartSize = 17;
+
   /// <summary>
-  /// Appends the operations as one record, writes it to the journal region and applies it to the mirror. The caller
-  /// holds the metadata lock.
+  /// Appends the operations as one record, writes it to the journal region and applies it to the mirror. The first
+  /// record of a group starts with the group's start, so opening a group costs no write of its own. The caller holds
+  /// the metadata lock.
   /// </summary>
   long AppendOperations()
   {
-    if (!GroupOpen)
-    {
-      var operations = Operations.ToArray();
-      Operations.Reset();
-      Operations.U8((byte)JournalOp.GroupStart);
-      Operations.I64(NextGroupNumber);
-      Operations.I64(DurableSequence);
-      ++NextGroupNumber;
-      GroupOpen = true;
-      Group.Reset();
-      AppendRecord(Operations.Written);
-      Operations.Reset();
-      Operations.Bytes(operations);
-    }
-    return AppendRecord(Operations.Written);
-  }
-
-  long AppendRecord(ReadOnlySpan<byte> operations)
-  {
     ThrowIfFailed();
-    var total = ContainerFormat.RecordHeaderSize + operations.Length + ContainerFormat.RecordTrailerSize;
+    var operations = Operations.Written;
+    var opensGroup = !GroupOpen;
+    var total = ContainerFormat.RecordHeaderSize + (opensGroup ? GroupStartSize : 0) + operations.Length +
+        ContainerFormat.RecordTrailerSize;
     if (total > ContainerFormat.MaximumRecordSize)
       throw new IOException("A metadata change of the single-file container is too large.");
-    var position = GroupOffset + Group.Length;
+    var position = GroupOffset + (opensGroup ? 0 : Group.Length);
     if (position + total > Header.JournalCapacity)
     {
       var full = new IOException($"The journal of the single-file container '{Device.Path}' is full.");
@@ -471,6 +458,12 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
     Record.U32(ContainerFormat.RecordMagic);
     Record.I64(Header.Generation);
     Record.I64(sequence);
+    if (opensGroup)
+    {
+      Record.U8((byte)JournalOp.GroupStart);
+      Record.I64(NextGroupNumber);
+      Record.I64(DurableSequence);
+    }
     Record.Bytes(operations);
     Record.U64(ContainerFormat.Hash(Record.Written));
     try
@@ -482,9 +475,15 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
       Fail(e);
       throw;
     }
+    if (opensGroup)
+    {
+      ++NextGroupNumber;
+      GroupOpen = true;
+      Group.Reset();
+    }
     Group.Bytes(Record.Written);
     LastSequence = sequence;
-    Mirror.Apply(operations);
+    Mirror.Apply(Record.Written[ContainerFormat.RecordHeaderSize..^ContainerFormat.RecordTrailerSize]);
     if (position + total > Header.JournalCapacity * 3 / 4)
       CheckpointWanted = true;
     return sequence;
@@ -589,24 +588,51 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
       released = true;
     }
     if (released)
-      TruncateFreeTail(force: false);
+      TruncateFreeTail();
   }
 
-  void TruncateFreeTail(bool force)
+  /// <summary>The space kept allocated beyond the used end: an eighth of it, within the limits.</summary>
+  long Slack(long end)
+  {
+    var maximum = Options.MaximumPreallocation;
+    return Math.Clamp(ContainerFormat.AlignUp(end / 8), Math.Min(4L << 20, maximum), maximum);
+  }
+
+  /// <summary>Allocates space ahead of the used end when the end passes it. The caller holds the metadata lock.</summary>
+  void ReserveSpace()
+  {
+    var end = Allocator.End;
+    if (end <= ReservedEnd || Options.MaximumPreallocation == 0)
+      return;
+    var target = end + Slack(end);
+    try
+    {
+      Device.Reserve(target);
+    }
+    catch (IOException)
+    {
+      // Only a hint: a write that needs the space fails by itself when the disk is full.
+    }
+    ReservedEnd = target;
+  }
+
+  /// <summary>Shrinks the file when its free tail, beyond the space kept allocated, reaches the threshold.</summary>
+  void TruncateFreeTail()
   {
     var physical = Device.Length;
-    var end = Allocator.End;
-    if (physical <= end || (!force && physical - end < Options.TruncateThreshold))
+    var target = Allocator.End + (Options.MaximumPreallocation == 0 ? 0 : Slack(Allocator.End));
+    if (physical - target < Options.TruncateThreshold)
       return;
     try
     {
-      Device.SetLength(end);
+      Device.SetLength(target);
     }
     catch (Exception e)
     {
       Fail(e);
       throw;
     }
+    ReservedEnd = Math.Min(ReservedEnd, target);
   }
 
   /// <summary>
@@ -665,6 +691,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
       var snapshot = Mirror.SerializeSnapshot(generation);
       var size = ContainerFormat.AlignUp(snapshot.Length);
       var region = Allocator.Allocate(size, size);
+      ReserveSpace();
       WriteDurably(region.Offset, snapshot);
       var header = new ContainerHeader
       {
@@ -714,34 +741,35 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
 
   #region File data
 
+  /// <summary>Reads without a lock: see <see cref="ContainerInode"/> for why a read that overlaps a truncation retries.</summary>
   internal int ReadData(ContainerInode inode, long position, Span<byte> buffer)
   {
     if (buffer.IsEmpty)
       return 0;
-    inode.Rw.EnterReadLock();
-    try
+    while (true)
     {
-      var length = inode.Length;
-      if (position >= length)
-        return 0;
-      var count = (int)Math.Min(buffer.Length, length - position);
-      ReadRange(inode, position, buffer[..count]);
-      return count;
-    }
-    finally
-    {
-      inode.Rw.ExitReadLock();
+      var version = Volatile.Read(ref inode.LayoutVersion);
+      // The length first: a write publishes the extents before the length that needs them.
+      var length = Volatile.Read(ref inode.Length);
+      var map = Volatile.Read(ref inode.Map);
+      var end = Math.Min(length, map.Capacity);
+      var count = position >= end ? 0 : (int)Math.Min(buffer.Length, end - position);
+      if (count > 0)
+        ReadRange(map, position, buffer[..count]);
+      Interlocked.MemoryBarrier();
+      if (Volatile.Read(ref inode.LayoutVersion) == version)
+        return count;
     }
   }
 
-  /// <summary>Reads bytes below the capacity. The caller holds the file's lock.</summary>
-  void ReadRange(ContainerInode inode, long position, Span<byte> buffer)
+  /// <summary>Reads bytes below the capacity of the map.</summary>
+  void ReadRange(ExtentMap map, long position, Span<byte> buffer)
   {
-    var index = inode.FindExtent(position);
+    var index = map.Find(position);
     while (!buffer.IsEmpty)
     {
-      var extent = inode.Extents[index];
-      var within = position - inode.ExtentStarts[index];
+      var extent = map[index];
+      var within = position - map.StartOf(index);
       var count = (int)Math.Min(buffer.Length, extent.Length - within);
       var read = Device.Read(extent.Offset + within, buffer[..count]);
       // Blocks past the physical end of the container read as zeros.
@@ -817,9 +845,9 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
         var need = end - inode.Capacity;
         // Extents double with the file, so a file of n bytes has O(log n) extents below the maximum size.
         var size = ContainerFormat.AlignUp(Math.Min(maximum, Math.Max(need, Math.Max(inode.Capacity, ContainerFormat.BlockSize))));
-        if (inode.Extents.Count > 0)
+        if (inode.Map.Count > 0)
         {
-          var tail = inode.Extents[^1].End;
+          var tail = inode.Map[inode.Map.Count - 1].End;
           var taken = Allocator.TryTakeAt(tail, size);
           if (taken > 0)
           {
@@ -830,6 +858,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
         var minimum = Math.Min(size, Math.Max(16 * ContainerFormat.BlockSize, size / 4));
         inode.AddExtent(Allocator.Allocate(size, minimum));
       }
+      ReserveSpace();
     }
   }
 
@@ -837,15 +866,16 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
   void WriteRange(ContainerInode inode, long position, ReadOnlySpan<byte> data)
   {
     var end = position + data.Length;
-    var index = inode.FindExtent(position);
+    var map = inode.Map;
+    var index = map.Find(position);
     var at = position;
     var remaining = data;
     try
     {
       while (!remaining.IsEmpty)
       {
-        var extent = inode.Extents[index];
-        var within = at - inode.ExtentStarts[index];
+        var extent = map[index];
+        var within = at - map.StartOf(index);
         var count = (int)Math.Min(remaining.Length, extent.Length - within);
         Device.Write(extent.Offset + within, remaining[..count]);
         remaining = remaining[count..];
@@ -892,7 +922,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
       while (from < to)
       {
         var count = (int)Math.Min(buffer.Length, to - from);
-        ReadRange(inode, from, buffer.AsSpan(0, count));
+        ReadRange(inode.Map, from, buffer.AsSpan(0, count));
         hash.Append(buffer.AsSpan(0, count));
         from += count;
       }
@@ -961,15 +991,16 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
         return;
       }
       BeginOperations();
-      if (inode.RecordedExtents < inode.Extents.Count)
+      if (inode.RecordedExtents < inode.Map.Count)
         OpExtents(inode);
       OpLength(JournalOp.Length, inode.Id, inode.Length);
       sequence = AppendOperations();
-      inode.RecordedExtents = inode.Extents.Count;
+      inode.RecordedExtents = inode.Map.Count;
       inode.JournalLength = inode.Length;
       inode.PendingBase = inode.Length;
       inode.PendingBaseSequence = sequence;
       inode.LastRecordSequence = sequence;
+      inode.UnrecordedBase = 0;
     }
     ResetHash(inode);
     SyncJournal(sequence);
@@ -987,11 +1018,12 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
     var buffer = ArrayPool<byte>.Shared.Rent((int)Math.Min(1 << 20, end - start));
     try
     {
-      var index = inode.FindExtent(start);
+      var map = inode.Map;
+      var index = map.Find(start);
       while (start < end)
       {
-        var extent = inode.Extents[index];
-        var within = start - inode.ExtentStarts[index];
+        var extent = map[index];
+        var within = start - map.StartOf(index);
         var count = (int)Math.Min(Math.Min(buffer.Length, end - start), extent.Length - within);
         if (count == extent.Length - within)
           ++index;
@@ -1021,8 +1053,9 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
   {
     var from = inode.JournalLength;
     var to = inode.Length;
-    if (to == from && inode.RecordedExtents == inode.Extents.Count)
+    if (to == from && inode.RecordedExtents == inode.Map.Count)
       return;
+    var baseLength = inode.UnrecordedBase;
     ulong hash = 0;
     if (to > from)
     {
@@ -1036,12 +1069,20 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
       if (inode.Name != null)
       {
         BeginOperations();
-        if (inode.RecordedExtents < inode.Extents.Count)
+        var writesBase = baseLength > inode.PendingBase && baseLength <= from;
+        if (writesBase)
+          OpLength(JournalOp.Length, inode.Id, baseLength);
+        if (inode.RecordedExtents < inode.Map.Count)
           OpExtents(inode);
         if (to > from)
           OpExtend(inode.Id, from, to, hash);
         var sequence = AppendOperations();
         inode.LastRecordSequence = sequence;
+        if (writesBase)
+        {
+          inode.PendingBase = baseLength;
+          inode.PendingBaseSequence = sequence;
+        }
         if (to > from)
         {
           if (inode.ProtectStart == inode.ProtectEnd)
@@ -1052,7 +1093,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
           inode.LastExtendSequence = sequence;
         }
       }
-      inode.RecordedExtents = inode.Extents.Count;
+      inode.RecordedExtents = inode.Map.Count;
       inode.JournalLength = to;
     }
     ResetHash(inode);
@@ -1061,7 +1102,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
   /// <summary>Flush(false): records what the file's stream wrote.</summary>
   internal void RecordFileAfterFlush(ContainerInode inode)
   {
-    if (inode.Length == inode.JournalLength && inode.RecordedExtents == inode.Extents.Count)
+    if (inode.Length == inode.JournalLength && inode.RecordedExtents == inode.Map.Count)
       return;
     EnsureJournalSpace();
     inode.Rw.EnterWriteLock();
@@ -1111,10 +1152,13 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
       }
       var dirty = end > start ? end - start : 0;
       var needJournal = linked && sequence > Volatile.Read(ref DurableSequence);
-      if (dirty == 0 && !needJournal)
+      // Stores through a mapping bypass the dirty range; a sync of the whole container covers them without
+      // rewriting bytes that the mapping may change meanwhile.
+      var mapped = Volatile.Read(ref inode.MapCount) > 0;
+      if (dirty == 0 && !needJournal && !mapped)
         return;
       var others = Volatile.Read(ref UnsyncedBytes) - dirty;
-      if (!Device.SupportsWriteThrough || dirty > Options.RangeSyncLimit || others <= Options.WholeSyncThreshold)
+      if (mapped || !Device.SupportsWriteThrough || dirty > Options.RangeSyncLimit || others <= Options.WholeSyncThreshold)
       {
         SyncAll();
       }
@@ -1151,21 +1195,10 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
         inode.DurableLength = durable;
       if (inode.DirtyWrites == writes)
         inode.ClearDirty();
+      // The base rides along with the file's next record: until then, the claims it would replace still verify.
       var baseLength = Math.Min(inode.DurableLength, inode.JournalLength);
-      if (baseLength <= inode.PendingBase || Failure != null)
-        return;
-      lock (MetaLock)
-      {
-        if (inode.Name == null || Failure != null || IsDisposed)
-          return;
-        // The base needs no sync of its own: until it is durable, the claims it replaces still verify.
-        BeginOperations();
-        OpLength(JournalOp.Length, inode.Id, baseLength);
-        var sequence = AppendOperations();
-        inode.PendingBase = baseLength;
-        inode.PendingBaseSequence = sequence;
-        inode.LastRecordSequence = sequence;
-      }
+      if (baseLength > inode.PendingBase && baseLength > inode.UnrecordedBase)
+        inode.UnrecordedBase = baseLength;
     }
     finally
     {
@@ -1201,6 +1234,10 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
   /// <summary>Shrinks a file. The caller holds the file's lock exclusively.</summary>
   void Truncate(ContainerInode inode, long length)
   {
+    if (inode.MapCount > 0 && length < inode.MappedLength)
+      throw new IOException("A file cannot shrink below its mapped bytes while the mapping lives.");
+    // A durable length from before the truncation may cover bytes that are rewritten after it.
+    inode.UnrecordedBase = 0;
     Volatile.Write(ref inode.Length, length);
     inode.DurableLength = Math.Min(inode.DurableLength, length);
     inode.LowWater = Math.Min(inode.LowWater, length);
@@ -1225,7 +1262,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
       if (inode.Name != null)
       {
         BeginOperations();
-        if (inode.RecordedExtents < inode.Extents.Count || removed.Count > 0)
+        if (inode.RecordedExtents < inode.Map.Count || removed.Count > 0)
           OpExtents(inode);
         OpLength(JournalOp.Truncate, inode.Id, baseLength);
         if (length > baseLength)
@@ -1243,10 +1280,123 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
           inode.LastExtendSequence = sequence;
         }
       }
-      inode.RecordedExtents = inode.Extents.Count;
+      inode.RecordedExtents = inode.Map.Count;
       inode.JournalLength = length;
       FreeLater(removed);
     }
+  }
+
+  /// <summary>
+  /// Maps the file's first bytes, which must lie in one extent: a file whose prefix does not moves to one extent
+  /// first. Returns null when the device cannot map.
+  /// </summary>
+  /// <remarks>
+  /// Stores through the mapping change bytes in place, outside the dirty range and the hashes of extension claims.
+  /// So the mapping starts with the whole file durable under a durable base, which no claim can outlive; the length
+  /// cannot shrink below the mapping; a sync of the file syncs the whole container; and the mapping keeps the file
+  /// open, so its extents stay its own until the mapping is gone.
+  /// </remarks>
+  internal FileMapping MapPrefix(ContainerInode inode, int length)
+  {
+    if (length <= 0)
+      throw new ArgumentOutOfRangeException(nameof(length));
+    EnsureJournalSpace();
+    inode.Rw.EnterWriteLock();
+    try
+    {
+      ThrowIfFailed();
+      if (inode.Name == null || length > inode.Length)
+        return null;
+      var size = ContainerFormat.AlignUp(length);
+      var moved = inode.Map.Count == 0 || inode.Map[0].Length < size ? MoveToOneExtent(inode) : null;
+      Promote(inode);
+      if (moved != null)
+      {
+        // The promotion recorded the new extent durably, so nothing refers to the old ones any more.
+        lock (MetaLock)
+          FreeLater(moved.All);
+      }
+      lock (MetaLock)
+      {
+        ++inode.OpenCount;
+        ++inode.MapCount;
+        inode.MappedLength = Math.Max(inode.MappedLength, length);
+      }
+      FileMapping mapping = null;
+      try
+      {
+        mapping = Device.Map(inode.Map[0].Offset, length, () => Unmapped(inode));
+      }
+      finally
+      {
+        if (mapping == null)
+          Unmapped(inode);
+      }
+      return mapping;
+    }
+    finally
+    {
+      inode.Rw.ExitWriteLock();
+    }
+  }
+
+  void Unmapped(ContainerInode inode)
+  {
+    if (IsDisposed)
+      return;
+    lock (MetaLock)
+    {
+      if (--inode.MapCount == 0)
+        inode.MappedLength = 0;
+      if (--inode.OpenCount == 0 && inode.Name == null)
+        ReleaseFile(inode);
+    }
+  }
+
+  /// <summary>
+  /// Copies a file into one new extent and returns the old extents. The caller holds the file's lock exclusively,
+  /// promotes the file next, which syncs the copy and then records the new extent durably, and only then frees the
+  /// old extents: until that record is durable, the journal refers to them.
+  /// </summary>
+  ExtentMap MoveToOneExtent(ContainerInode inode)
+  {
+    var old = inode.Map;
+    var size = Math.Max(ContainerFormat.BlockSize, ContainerFormat.AlignUp(Math.Max(inode.Length, old.Capacity)));
+    Extent target;
+    lock (MetaLock)
+    {
+      ThrowIfFailed();
+      target = Allocator.Allocate(size, size);
+      ReserveSpace();
+    }
+    var buffer = ArrayPool<byte>.Shared.Rent((int)Math.Min(1 << 20, Math.Max(1, inode.Length)));
+    try
+    {
+      for (long position = 0; position < inode.Length;)
+      {
+        var count = (int)Math.Min(buffer.Length, inode.Length - position);
+        ReadRange(old, position, buffer.AsSpan(0, count));
+        Device.Write(target.Offset + position, buffer.AsSpan(0, count));
+        position += count;
+      }
+    }
+    catch (Exception e)
+    {
+      Fail(e);
+      throw;
+    }
+    finally
+    {
+      ArrayPool<byte>.Shared.Return(buffer);
+    }
+    lock (MetaLock)
+    {
+      inode.ClearExtents();
+      inode.AddExtent(target);
+      inode.MarkDirty(0, inode.Length);
+      Interlocked.Add(ref UnsyncedBytes, inode.Length);
+    }
+    return old;
   }
 
   /// <summary>Closes a stream of the file.</summary>
@@ -1276,7 +1426,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
         BeginOperations();
         OpExtents(inode);
         inode.LastRecordSequence = AppendOperations();
-        inode.RecordedExtents = inode.Extents.Count;
+        inode.RecordedExtents = inode.Map.Count;
         FreeLater(removed);
       }
     }
@@ -1289,10 +1439,8 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
   /// <summary>Frees a deleted file's extents. The caller holds the metadata lock, and no stream has the file.</summary>
   void ReleaseFile(ContainerInode inode)
   {
-    FreeLater(inode.Extents);
-    inode.Extents.Clear();
-    inode.ExtentStarts.Clear();
-    inode.Capacity = 0;
+    FreeLater(inode.Map.All);
+    inode.ClearExtents();
   }
 
   #endregion
@@ -1545,7 +1693,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
           throw new IOException($"The file '{path}' is too large to read into one array.");
         var bytes = new byte[length];
         if (length > 0)
-          ReadRange(inode, 0, bytes);
+          ReadRange(inode.Map, 0, bytes);
         return bytes;
       }
       finally
@@ -1705,12 +1853,12 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
             BeginOperations();
             foreach (var inode in Names.Values)
             {
-              if (inode.RecordedExtents < inode.Extents.Count)
+              if (inode.RecordedExtents < inode.Map.Count)
                 OpExtents(inode);
               if (inode.Length > inode.PendingBase || inode.JournalLength != inode.Length ||
                   inode.ProtectEnd > inode.ProtectStart)
                 OpLength(JournalOp.Length, inode.Id, inode.Length);
-              inode.RecordedExtents = inode.Extents.Count;
+              inode.RecordedExtents = inode.Map.Count;
               if (Operations.Length > ContainerFormat.MaximumRecordSize / 2)
               {
                 AppendOperations();
@@ -1800,7 +1948,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
   {
     path = ContainerPaths.Normalize(path);
     lock (MetaLock)
-      return Names[path].Extents.ToArray();
+      return Names[path].Map.All.ToArray();
   }
 
   /// <summary>
@@ -1817,7 +1965,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
       {
         if (!Mirror.Names.TryGetValue(name, out var file) || file.Id != inode.Id)
           throw new InvalidOperationException($"The journal has another file for '{name}'.");
-        if (inode.RecordedExtents == inode.Extents.Count && !file.Extents.SequenceEqual(inode.Extents))
+        if (inode.RecordedExtents == inode.Map.Count && !file.Extents.SequenceEqual(inode.Map.All))
           throw new InvalidOperationException($"The journal has other extents for '{name}'.");
       }
       if (!Mirror.Directories.SetEquals(Directories))

@@ -34,9 +34,18 @@ public sealed class SingleFileOptions
   public long WholeSyncThreshold { get; set; } = 256 * 1024;
 
   /// <summary>
-  /// The container file is truncated when its free tail reaches this size, in bytes. The default is 16 MiB.
+  /// The container file is truncated when its free tail, beyond the preallocated space, reaches this size, in bytes.
+  /// The default is 16 MiB.
   /// </summary>
   public long TruncateThreshold { get; set; } = 16L * 1024 * 1024;
+
+  /// <summary>
+  /// The most space allocated ahead of the used part of the container, in bytes: an eighth of the used size, from
+  /// 4 MiB up to this. Writes into allocated space change no file size and allocate no blocks, so a sync of the WAL
+  /// does not wait for the file system to order the metadata of data that other files write. 0 turns it off. The
+  /// default is 256 MiB.
+  /// </summary>
+  public long MaximumPreallocation { get; set; } = 256L * 1024 * 1024;
 
   internal void Validate()
   {
@@ -51,6 +60,9 @@ public sealed class SingleFileOptions
       throw new ArgumentOutOfRangeException(nameof(RangeSyncLimit), RangeSyncLimit, null);
     if (TruncateThreshold < ContainerFormat.BlockSize)
       throw new ArgumentOutOfRangeException(nameof(TruncateThreshold), TruncateThreshold, null);
+    if (MaximumPreallocation < 0 || !ContainerFormat.IsAligned(MaximumPreallocation))
+      throw new ArgumentOutOfRangeException(nameof(MaximumPreallocation), MaximumPreallocation,
+          "The preallocation must be 0 or a positive multiple of 4096.");
   }
 
   internal SingleFileOptions Clone() => (SingleFileOptions)MemberwiseClone();

@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.IO.MemoryMappedFiles;
 using System.Runtime.CompilerServices;
+using ZoneTree.AbstractFileStream;
 
 namespace ZoneTree.WAL;
 
@@ -12,6 +13,8 @@ namespace ZoneTree.WAL;
 internal sealed unsafe class MappedTailFile : MemoryManager<byte>
 {
   public const int HeaderSize = 2 * sizeof(int);
+
+  readonly FileMapping Mapping;
 
   readonly MemoryMappedFile MappedFile;
 
@@ -28,20 +31,15 @@ internal sealed unsafe class MappedTailFile : MemoryManager<byte>
   /// </summary>
   public byte* Data { get; }
 
-  /// <param name="fileStream">The tail file. It stays open and it must
-  /// be longer than the capacity by the size of the header.</param>
+  /// <param name="mapping">The mapping of the tail file's first bytes: the header and the capacity. The file stays
+  /// open while the mapping lives.</param>
   /// <param name="capacity">The capacity of the tail block.</param>
-  public MappedTailFile(FileStream fileStream, int capacity)
+  public MappedTailFile(FileMapping mapping, int capacity)
   {
     Capacity = capacity;
-    MappedFile = MemoryMappedFile.CreateFromFile(
-        fileStream,
-        null,
-        0,
-        MemoryMappedFileAccess.ReadWrite,
-        HandleInheritability.None,
-        true);
-    View = MappedFile.CreateViewAccessor(0, HeaderSize + capacity, MemoryMappedFileAccess.ReadWrite);
+    Mapping = mapping;
+    MappedFile = mapping.File;
+    View = mapping.View;
     byte* pointer = null;
     View.SafeMemoryMappedViewHandle.AcquirePointer(ref pointer);
     FileStart = pointer;
@@ -108,6 +106,10 @@ internal sealed unsafe class MappedTailFile : MemoryManager<byte>
         handle.Dispose();
       View.Dispose();
     }
-    finally { MappedFile.Dispose(); }
+    finally
+    {
+      MappedFile.Dispose();
+      Mapping.Released();
+    }
   }
 }
