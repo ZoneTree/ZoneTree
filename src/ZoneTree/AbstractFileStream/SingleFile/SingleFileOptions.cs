@@ -15,9 +15,11 @@ public sealed class SingleFileOptions
 
   /// <summary>
   /// The size of the journal region of a new container, in bytes. A full journal triggers a checkpoint, which
-  /// writes the file table and starts the journal over. The default is 8 MiB.
+  /// writes the file table and starts the journal over. Opening a container reads the whole region, so a larger one
+  /// opens slower and checkpoints less often. The default is 1 MiB: a checkpoint per about 190 syncs of files, or
+  /// per thousands of metadata changes between syncs.
   /// </summary>
-  public long JournalSize { get; set; } = 8L * 1024 * 1024;
+  public long JournalSize { get; set; } = 1024 * 1024;
 
   /// <summary>
   /// The largest amount of unsynced data of one file that a sync writes back by itself, in bytes. A sync of a file

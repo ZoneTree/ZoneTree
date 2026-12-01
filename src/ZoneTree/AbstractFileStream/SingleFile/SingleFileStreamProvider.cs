@@ -206,14 +206,25 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
       throw ContainerFormat.Corrupt(Device.Path, "its snapshot is truncated.");
     Mirror = JournalState.DeserializeSnapshot(snapshot, Header.Generation, Device.Path);
 
-    var journal = new byte[Header.JournalCapacity];
-    Device.Read(Header.JournalOffset, journal);
-    // A checkpoint writes its first record at the start of the journal only after its header is durable. Such a
-    // record with no valid header of its generation means a durable header was damaged; the older slot would lose
-    // every record since.
-    if (JournalState.TryParseRecord(journal, Header.Generation + 1, out _, out _, out _))
-      throw ContainerFormat.Corrupt(Device.Path, "its newest header slot is damaged.");
-    var replay = Mirror.Replay(journal, Header.Generation, Header.JournalStartSequence, Device.Path);
+    var capacity = (int)Header.JournalCapacity;
+    var buffer = ArrayPool<byte>.Shared.Rent(capacity);
+    ReplayResult replay;
+    try
+    {
+      var journal = buffer.AsSpan(0, capacity);
+      var filled = Device.Read(Header.JournalOffset, journal);
+      journal[filled..].Clear();
+      // A checkpoint writes its first record at the start of the journal only after its header is durable. Such a
+      // record with no valid header of its generation means a durable header was damaged; the older slot would lose
+      // every record since.
+      if (JournalState.TryParseRecord(journal, Header.Generation + 1, out _, out _, out _))
+        throw ContainerFormat.Corrupt(Device.Path, "its newest header slot is damaged.");
+      replay = Mirror.Replay(journal, Header.Generation, Header.JournalStartSequence, Device.Path);
+    }
+    finally
+    {
+      ArrayPool<byte>.Shared.Return(buffer);
+    }
 
     var used = new List<Extent>
     {
@@ -1185,7 +1196,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
   }
 
   /// <summary>Records the file's new durable length after a sync, and a base record for it.</summary>
-  void PublishSync(ContainerInode inode, long length, long writes)
+  static void PublishSync(ContainerInode inode, long length, long writes)
   {
     inode.Rw.EnterWriteLock();
     try
@@ -1299,7 +1310,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
   internal FileMapping MapPrefix(ContainerInode inode, int length)
   {
     if (length <= 0)
-      throw new ArgumentOutOfRangeException(nameof(length));
+      return null;
     EnsureJournalSpace();
     inode.Rw.EnterWriteLock();
     try
