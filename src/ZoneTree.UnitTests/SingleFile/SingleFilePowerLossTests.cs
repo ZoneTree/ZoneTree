@@ -620,6 +620,48 @@ public sealed class SingleFilePowerLossTests
   }
 
   [Test]
+  public void AJournalSyncDuringAWholeSyncNeedsNotWaitForIt()
+  {
+    // The merge's sync is over the range limit, so it syncs the whole container; the WAL's goes by itself.
+    Mode = "range";
+    var device = SingleFileTestOptions.Device(Mode);
+    using var provider = Open(device);
+    LeaveStaleFrames(provider);
+    using var wal = provider.CreateFileStream("wal", FileMode.Create, FileAccess.Write, FileShare.None, 0);
+    wal.Write(Frame(1, 0, 1));
+    wal.Flush(true);
+    using var merge = provider.CreateFileStream("merge", FileMode.Create, FileAccess.Write, FileShare.None);
+    for (var i = 0; i < 1100; ++i)
+      merge.Write(Frame(2, i, 1));
+    merge.Flush();
+    var images = new List<PowerLossContainerDevice>();
+    var random = new Random(13);
+    var inside = false;
+    device.BeforeDurableChange = d =>
+    {
+      if (inside || d.SyncCount == 0)
+        return;
+      inside = true;
+      // The merge's whole sync is running and has made nothing durable yet: a commit syncs the WAL meanwhile.
+      wal.Write(Frame(1, 1, 1));
+      wal.Flush(true);
+      images.Add(d.SimulatePowerLoss());
+      for (var i = 0; i < 10; ++i)
+        images.Add(d.SimulateTornPowerLoss(random));
+    };
+    merge.Flush(true);
+    device.BeforeDurableChange = null;
+    Assert.That(inside, Is.True);
+    foreach (var image in images)
+    {
+      using var reopened = Open(image);
+      Assert.That(ReadFrames(reopened, "wal", 1), Has.Length.EqualTo(2), "the commit is durable on its own");
+      if (reopened.FileExists("merge"))
+        ReadFrames(reopened, "merge", 2);
+    }
+  }
+
+  [Test]
   public void ARecordAppendedDuringAGroupSyncNeverMakesATornGroupLookDamaged()
   {
     var device = new PowerLossContainerDevice();

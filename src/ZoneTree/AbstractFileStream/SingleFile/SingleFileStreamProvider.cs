@@ -69,6 +69,9 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
 
   readonly ContainerWriter Group = new();
 
+  // Sealed groups whose durability is not known yet, in journal order.
+  readonly List<SealedGroup> InFlight = new();
+
   JournalState Mirror;
 
   ContainerHeader Header;
@@ -509,23 +512,54 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
     GroupOffset = ContainerFormat.AlignUp(GroupOffset + Group.Length);
     Group.Reset();
     GroupOpen = false;
+    InFlight.Add(group);
     return group;
   }
 
-  void WriteGroupDurably(SealedGroup group)
+  /// <summary>
+  /// Makes every sealed group durable, with one durable write of the journal range they span. The caller holds the
+  /// sync gate and not the metadata lock.
+  /// </summary>
+  /// <remarks>
+  /// A group sealed by a sync of the whole container that is still running is written again here, so a sync of
+  /// the journal never waits for that sync, which may be writing back gigabytes of a merge. Replay applies a prefix
+  /// of the records, so a group counts as durable only with every group before it; writing them all together
+  /// keeps that order.
+  /// </remarks>
+  void WriteGroupsDurably()
   {
+    SealedGroup[] groups;
+    lock (MetaLock)
+    {
+      ThrowIfFailed();
+      groups = InFlight.Where(x => x.LastSequence > DurableSequence).ToArray();
+    }
+    if (groups.Length == 0)
+      return;
     try
     {
       if (Device.SupportsWriteThrough)
-        Device.WriteThrough(group.Offset, group.Bytes);
+      {
+        var start = groups[0].Offset;
+        var last = groups[^1];
+        var span = new byte[last.Offset + last.Bytes.Length - start];
+        // The gaps between groups, at their block boundaries, hold no records: zeros replay as nothing.
+        foreach (var group in groups)
+          group.Bytes.CopyTo(span, group.Offset - start);
+        Device.WriteThrough(start, span);
+      }
       else
+      {
         Device.Sync();
+      }
     }
     catch (Exception e)
     {
       Fail(e);
       throw;
     }
+    lock (MetaLock)
+      MarkDurable(groups[^1].LastSequence);
   }
 
   /// <summary>Makes every record up to the sequence number durable.</summary>
@@ -537,49 +571,50 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
     {
       if (DurableSequence >= sequence)
         return;
-      SealedGroup group;
       lock (MetaLock)
       {
         ThrowIfFailed();
-        group = SealGroup();
+        SealGroup();
       }
-      if (group != null)
-      {
-        WriteGroupDurably(group);
-        lock (MetaLock)
-          MarkDurable(group.LastSequence);
-      }
+      WriteGroupsDurably();
       CheckpointIfWanted();
     }
   }
 
   /// <summary>Syncs the whole container: every write and every record so far.</summary>
+  /// <remarks>
+  /// The sync runs outside the sync gate: it can take seconds behind a merge, and a sync of the journal in the
+  /// meantime writes the groups it needs by themselves. Every record written before the sync starts is durable
+  /// when it returns.
+  /// </remarks>
   void SyncAll()
   {
+    long covered;
+    long unsynced;
     lock (SyncGate)
     {
-      SealedGroup group;
       lock (MetaLock)
       {
         ThrowIfFailed();
-        group = SealGroup();
+        SealGroup();
+        covered = LastSequence;
       }
-      var unsynced = Volatile.Read(ref UnsyncedBytes);
-      try
-      {
-        Device.Sync();
-      }
-      catch (Exception e)
-      {
-        Fail(e);
-        throw;
-      }
-      Interlocked.Add(ref UnsyncedBytes, -unsynced);
-      if (group != null)
-      {
-        lock (MetaLock)
-          MarkDurable(group.LastSequence);
-      }
+      unsynced = Volatile.Read(ref UnsyncedBytes);
+    }
+    try
+    {
+      Device.Sync();
+    }
+    catch (Exception e)
+    {
+      Fail(e);
+      throw;
+    }
+    Interlocked.Add(ref UnsyncedBytes, -unsynced);
+    lock (SyncGate)
+    {
+      lock (MetaLock)
+        MarkDurable(covered);
       CheckpointIfWanted();
     }
   }
@@ -592,6 +627,10 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
   {
     if (sequence > DurableSequence)
       Volatile.Write(ref DurableSequence, sequence);
+    var done = 0;
+    while (done < InFlight.Count && InFlight[done].LastSequence <= DurableSequence)
+      ++done;
+    InFlight.RemoveRange(0, done);
     var released = false;
     while (PendingFrees.Count > 0 && PendingFrees.Peek().Sequence <= DurableSequence)
     {
@@ -1881,13 +1920,9 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
             BeginOperations();
             Operations.U8((byte)JournalOp.Close);
             AppendOperations();
-            var group = SealGroup();
-            if (group != null)
-            {
-              WriteGroupDurably(group);
-              MarkDurable(group.LastSequence);
-            }
+            SealGroup();
           }
+          WriteGroupsDurably();
         }
       }
     }

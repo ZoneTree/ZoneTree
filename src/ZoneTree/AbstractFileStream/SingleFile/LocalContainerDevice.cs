@@ -19,6 +19,12 @@ namespace ZoneTree.AbstractFileStream.SingleFile;
 /// range only, so a small durable write does not wait for megabytes that other files of the container have in the
 /// page cache. Elsewhere, a durable write is a write and a sync through <see cref="FileStream.Flush(bool)"/>.
 /// </para>
+/// <para>
+/// On Linux, reads and writes call <c>pread</c> and <c>pwrite</c> on the file descriptor itself. Every
+/// <see cref="RandomAccess"/> call counts a reference on the one <see cref="SafeFileHandle"/> that all threads share,
+/// and that counter's cache line bounced between the cores of concurrent readers. The descriptor stays valid until
+/// <see cref="Dispose"/>, which no I/O may overlap.
+/// </para>
 /// </remarks>
 internal sealed unsafe class LocalContainerDevice : IContainerDevice
 {
@@ -41,12 +47,17 @@ internal sealed unsafe class LocalContainerDevice : IContainerDevice
 
   volatile bool CanAllocate;
 
+  // The descriptor on Linux, or -1.
+  readonly int Descriptor = -1;
+
   public string Path { get; }
 
   LocalContainerDevice(string path, SafeFileHandle handle)
   {
     Path = path;
     Handle = handle;
+    if (OperatingSystem.IsLinux())
+      Descriptor = (int)handle.DangerousGetHandle();
     Stream = new FileStream(handle, FileAccess.ReadWrite, bufferSize: 0);
     CanWriteThrough = OperatingSystem.IsLinux();
     CanDataSync = OperatingSystem.IsLinux();
@@ -83,6 +94,27 @@ internal sealed unsafe class LocalContainerDevice : IContainerDevice
   public int Read(long offset, Span<byte> buffer)
   {
     var total = 0;
+    if (Descriptor >= 0)
+    {
+      fixed (byte* start = buffer)
+      {
+        while (total < buffer.Length)
+        {
+          var read = PRead(Descriptor, start + total, (nuint)(buffer.Length - total), offset + total);
+          if (read < 0)
+          {
+            var error = Marshal.GetLastPInvokeError();
+            if (error == Interrupted)
+              continue;
+            throw new IOException($"Could not read '{Path}'.", new Win32Exception(error));
+          }
+          if (read == 0)
+            break;
+          total += (int)read;
+        }
+      }
+      return total;
+    }
     while (total < buffer.Length)
     {
       var read = RandomAccess.Read(Handle, buffer[total..], offset + total);
@@ -95,7 +127,27 @@ internal sealed unsafe class LocalContainerDevice : IContainerDevice
 
   public void Write(long offset, ReadOnlySpan<byte> buffer)
   {
-    RandomAccess.Write(Handle, buffer, offset);
+    if (Descriptor < 0)
+    {
+      RandomAccess.Write(Handle, buffer, offset);
+      return;
+    }
+    fixed (byte* start = buffer)
+    {
+      var done = 0;
+      while (done < buffer.Length)
+      {
+        var written = PWrite(Descriptor, start + done, (nuint)(buffer.Length - done), offset + done);
+        if (written < 0)
+        {
+          var error = Marshal.GetLastPInvokeError();
+          if (error == Interrupted)
+            continue;
+          throw new IOException($"Could not write to '{Path}'.", new Win32Exception(error));
+        }
+        done += (int)written;
+      }
+    }
   }
 
   public void WriteThrough(long offset, ReadOnlySpan<byte> buffer)
@@ -235,11 +287,19 @@ internal sealed unsafe class LocalContainerDevice : IContainerDevice
   [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
   static extern int FDataSync(SafeFileHandle handle);
 
-  [DllImport("libc", EntryPoint = "fallocate", SetLastError = true)]
+  [DllImport("libc", EntryPoint = "pread64", SetLastError = true)]
+  [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+  static extern nint PRead(int descriptor, byte* buffer, nuint count, long offset);
+
+  [DllImport("libc", EntryPoint = "pwrite64", SetLastError = true)]
+  [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+  static extern nint PWrite(int descriptor, byte* buffer, nuint count, long offset);
+
+  [DllImport("libc", EntryPoint = "fallocate64", SetLastError = true)]
   [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
   static extern int FAllocate(SafeFileHandle handle, int mode, long offset, long length);
 
-  [DllImport("libc", EntryPoint = "pwritev2", SetLastError = true)]
+  [DllImport("libc", EntryPoint = "pwritev64v2", SetLastError = true)]
   [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
   static extern nint PWriteV2(SafeFileHandle handle, IoVector* vectors, int count, long offset, int flags);
 #pragma warning restore SYSLIB1054
