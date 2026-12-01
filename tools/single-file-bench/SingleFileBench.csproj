@@ -8,6 +8,7 @@
     <LangVersion>15.0</LangVersion>
     <ServerGarbageCollection>true</ServerGarbageCollection>
     <TieredPGO>true</TieredPGO>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/ZoneTree/ZoneTree.csproj" />

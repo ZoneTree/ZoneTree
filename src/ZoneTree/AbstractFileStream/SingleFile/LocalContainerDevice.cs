@@ -20,10 +20,11 @@ namespace ZoneTree.AbstractFileStream.SingleFile;
 /// page cache. Elsewhere, a durable write is a write and a sync through <see cref="FileStream.Flush(bool)"/>.
 /// </para>
 /// <para>
-/// On Linux, reads and writes call <c>pread</c> and <c>pwrite</c> on the file descriptor itself. Every
-/// <see cref="RandomAccess"/> call counts a reference on the one <see cref="SafeFileHandle"/> that all threads share,
-/// and that counter's cache line bounced between the cores of concurrent readers. The descriptor stays valid until
-/// <see cref="Dispose"/>, which no I/O may overlap.
+/// On Linux, reads and writes call <c>pread</c> and <c>pwrite</c> on descriptors of their own: one per thread, from a
+/// pool of descriptors that each open the file anew through <c>/proc/self/fd</c>. In a multithreaded process the
+/// kernel counts a reference on the open file for every <c>pread</c>, so threads that share one descriptor bounce
+/// that counter's cache line, which held eight readers to the speed of four; a local file has a descriptor per stream
+/// and does not. The descriptors stay valid until <see cref="Dispose"/>, which no I/O may overlap.
 /// </para>
 /// </remarks>
 internal sealed unsafe class LocalContainerDevice : IContainerDevice
@@ -47,8 +48,16 @@ internal sealed unsafe class LocalContainerDevice : IContainerDevice
 
   volatile bool CanAllocate;
 
-  // The descriptor on Linux, or -1.
-  readonly int Descriptor = -1;
+  const int ReadWriteCloseOnExec = 2 | 0x80000; // O_RDWR | O_CLOEXEC
+
+  // On Linux, the descriptors that reads and writes use: the handle's own and more of the same file, or empty.
+  readonly int[] Descriptors = Array.Empty<int>();
+
+  // The pool slot of each thread.
+  [ThreadStatic]
+  static int Slot;
+
+  static int NextSlot;
 
   public string Path { get; }
 
@@ -56,12 +65,51 @@ internal sealed unsafe class LocalContainerDevice : IContainerDevice
   {
     Path = path;
     Handle = handle;
-    if (OperatingSystem.IsLinux())
-      Descriptor = (int)handle.DangerousGetHandle();
     Stream = new FileStream(handle, FileAccess.ReadWrite, bufferSize: 0);
     CanWriteThrough = OperatingSystem.IsLinux();
     CanDataSync = OperatingSystem.IsLinux();
     CanAllocate = OperatingSystem.IsLinux();
+    if (OperatingSystem.IsLinux())
+      Descriptors = OpenDescriptors((int)handle.DangerousGetHandle());
+  }
+
+  /// <summary>
+  /// Opens the file again through the descriptor's /proc entry: new open files of the same inode, without the
+  /// lock, which stays with the handle. Falls back to the handle's descriptor alone.
+  /// </summary>
+  static int[] OpenDescriptors(int descriptor)
+  {
+    var count = Math.Clamp(Environment.ProcessorCount, 1, 16);
+    var descriptors = new List<int> { descriptor };
+    try
+    {
+      var procPath = "/proc/self/fd/" + descriptor.ToString(System.Globalization.CultureInfo.InvariantCulture);
+      while (descriptors.Count < count)
+      {
+        var opened = OpenFile(procPath, ReadWriteCloseOnExec);
+        if (opened < 0)
+          break;
+        descriptors.Add(opened);
+      }
+    }
+    catch (Exception e) when (e is EntryPointNotFoundException or DllNotFoundException)
+    {
+    }
+    return descriptors.ToArray();
+  }
+
+  int Descriptor
+  {
+    get
+    {
+      var descriptors = Descriptors;
+      if (descriptors.Length == 0)
+        return -1;
+      var slot = Slot;
+      if (slot == 0)
+        Slot = slot = Interlocked.Increment(ref NextSlot);
+      return descriptors[(uint)slot % (uint)descriptors.Length];
+    }
   }
 
   /// <summary>
@@ -94,13 +142,14 @@ internal sealed unsafe class LocalContainerDevice : IContainerDevice
   public int Read(long offset, Span<byte> buffer)
   {
     var total = 0;
-    if (Descriptor >= 0)
+    var descriptor = Descriptor;
+    if (descriptor >= 0)
     {
       fixed (byte* start = buffer)
       {
         while (total < buffer.Length)
         {
-          var read = PRead(Descriptor, start + total, (nuint)(buffer.Length - total), offset + total);
+          var read = PRead(descriptor, start + total, (nuint)(buffer.Length - total), offset + total);
           if (read < 0)
           {
             var error = Marshal.GetLastPInvokeError();
@@ -127,7 +176,8 @@ internal sealed unsafe class LocalContainerDevice : IContainerDevice
 
   public void Write(long offset, ReadOnlySpan<byte> buffer)
   {
-    if (Descriptor < 0)
+    var descriptor = Descriptor;
+    if (descriptor < 0)
     {
       RandomAccess.Write(Handle, buffer, offset);
       return;
@@ -137,7 +187,7 @@ internal sealed unsafe class LocalContainerDevice : IContainerDevice
       var done = 0;
       while (done < buffer.Length)
       {
-        var written = PWrite(Descriptor, start + done, (nuint)(buffer.Length - done), offset + done);
+        var written = PWrite(descriptor, start + done, (nuint)(buffer.Length - done), offset + done);
         if (written < 0)
         {
           var error = Marshal.GetLastPInvokeError();
@@ -271,6 +321,9 @@ internal sealed unsafe class LocalContainerDevice : IContainerDevice
 
   public void Dispose()
   {
+    // The first descriptor is the handle's own, which the handle closes.
+    for (var i = 1; i < Descriptors.Length; ++i)
+      _ = CloseFile(Descriptors[i]);
     Stream.Dispose();
     Handle.Dispose();
   }
@@ -286,6 +339,16 @@ internal sealed unsafe class LocalContainerDevice : IContainerDevice
   [DllImport("libc", EntryPoint = "fdatasync", SetLastError = true)]
   [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
   static extern int FDataSync(SafeFileHandle handle);
+
+#pragma warning disable CA2101 // POSIX paths are UTF-8; LPUTF8Str explicitly supplies that encoding.
+  [DllImport("libc", EntryPoint = "open", SetLastError = true)]
+  [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+  static extern int OpenFile([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
+#pragma warning restore CA2101
+
+  [DllImport("libc", EntryPoint = "close", SetLastError = true)]
+  [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+  static extern int CloseFile(int descriptor);
 
   [DllImport("libc", EntryPoint = "pread64", SetLastError = true)]
   [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]

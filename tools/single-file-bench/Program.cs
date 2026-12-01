@@ -11,6 +11,11 @@ using ZoneTree.AbstractFileStream.SingleFile;
 // of the rounds. The data directory must be on the disk under test (not tmpfs); everything in it is deleted.
 
 var root = args.Length > 0 ? args[0] : throw new ArgumentException("Give a data directory.");
+if (args.Length > 1 && args[1] == "readprobe")
+{
+  ReadProbe.Run(root);
+  return;
+}
 if (args.Length > 1 && args[1] == "open")
 {
   // open DATA_DIRECTORY open JOURNAL_SIZE: the time to open a container with a few files and read one.
