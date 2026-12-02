@@ -49,6 +49,15 @@ public sealed class SingleFileOptions
   /// </summary>
   public long MaximumPreallocation { get; set; } = 256L * 1024 * 1024;
 
+  /// <summary>
+  /// Freed extents of at least this size, in bytes, are punched out of the container file (<c>fallocate</c> with
+  /// <c>FALLOC_FL_PUNCH_HOLE</c> on Linux) once their release is durable, so the disk space the file uses follows its
+  /// live data; the file keeps its size and layout. Space taken from a range that may be a hole, punched in this
+  /// session or free when the container opened, is allocated again before its first write, so writes into it
+  /// allocate no blocks. 0, the default, turns it off.
+  /// </summary>
+  public long PunchThreshold { get; set; }
+
   internal void Validate()
   {
     if (MaximumExtentSize < ContainerFormat.BlockSize || !ContainerFormat.IsAligned(MaximumExtentSize))
@@ -65,6 +74,8 @@ public sealed class SingleFileOptions
     if (MaximumPreallocation < 0 || !ContainerFormat.IsAligned(MaximumPreallocation))
       throw new ArgumentOutOfRangeException(nameof(MaximumPreallocation), MaximumPreallocation,
           "The preallocation must be 0 or a positive multiple of 4096.");
+    if (PunchThreshold < 0)
+      throw new ArgumentOutOfRangeException(nameof(PunchThreshold), PunchThreshold, null);
   }
 
   internal SingleFileOptions Clone() => (SingleFileOptions)MemberwiseClone();

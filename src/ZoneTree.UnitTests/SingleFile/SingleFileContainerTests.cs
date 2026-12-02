@@ -99,6 +99,49 @@ public sealed class SingleFileContainerTests
   }
 
   [Test]
+  public void FreedSpaceInTheMiddleIsPunchedAndAllocatedAgainWhenReused()
+  {
+    var device = new PowerLossContainerDevice();
+    var images = new List<(PowerLossContainerDevice Image, int Stage)>();
+    var stage = 0;
+    using (var provider = Open(device))
+    {
+      for (var i = 0; i < 8; ++i)
+        WriteFile(provider, $"f{i}", Pattern(100_000, i));
+      device.BeforeDurableChange = d => images.Add((d.SimulatePowerLoss(), stage));
+      device.AfterDurableChange = d => images.Add((d.SimulatePowerLoss(), stage));
+      // Closing the files trimmed their spare capacity, which may be punched already.
+      var punched = device.PunchCount;
+      for (var i = 0; i < 8; i += 2)
+        provider.DeleteFile($"f{i}");
+      // Nothing is punched before the deletions are durable.
+      Assert.That(device.PunchCount, Is.EqualTo(punched));
+      provider.SyncDirectory("");
+      stage = 1;
+      Assert.That(device.PunchCount, Is.GreaterThan(punched));
+      var preallocated = device.PreallocateCount;
+      WriteFile(provider, "again", Pattern(150_000, 99));
+      stage = 2;
+      Assert.That(device.PreallocateCount, Is.GreaterThan(preallocated), "reused holes are allocated again");
+      device.BeforeDurableChange = null;
+      device.AfterDurableChange = null;
+      provider.CheckConsistency();
+    }
+    images.Add((device.SimulateProcessCrash(), 2));
+    foreach (var (image, imageStage) in images)
+    {
+      using var reopened = Open(image);
+      reopened.CheckConsistency();
+      for (var i = 1; i < 8; i += 2)
+        Assert.That(reopened.ReadAllBytes($"f{i}"), Is.EqualTo(Pattern(100_000, i)), $"f{i}");
+      if (imageStage >= 1)
+        Assert.That(Enumerable.Range(0, 4).Any(i => reopened.FileExists($"f{i * 2}")), Is.False);
+      if (imageStage == 2)
+        Assert.That(reopened.ReadAllBytes("again"), Is.EqualTo(Pattern(150_000, 99)));
+    }
+  }
+
+  [Test]
   public void FreedSpaceInTheMiddleIsReused()
   {
     var device = new PowerLossContainerDevice();

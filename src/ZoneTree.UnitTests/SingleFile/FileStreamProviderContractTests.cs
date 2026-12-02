@@ -454,6 +454,8 @@ internal static class SingleFileTestOptions
     JournalSize = 64 * 1024,
     TruncateThreshold = 64 * 1024,
     MaximumPreallocation = 64 * 1024,
+    // Every freed extent below the end is punched.
+    PunchThreshold = 4096,
   };
 
   /// <summary>

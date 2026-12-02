@@ -51,6 +51,12 @@ internal sealed unsafe class LocalContainerDevice : IContainerDevice
 
   volatile bool CanSyncRange;
 
+  volatile bool CanPunch;
+
+  const int KeepSize = 1; // FALLOC_FL_KEEP_SIZE
+
+  const int PunchHole = 2; // FALLOC_FL_PUNCH_HOLE
+
   static readonly long PageSize = Environment.SystemPageSize;
 
   const int ProtectRead = 1; // PROT_READ
@@ -83,6 +89,7 @@ internal sealed unsafe class LocalContainerDevice : IContainerDevice
     CanDataSync = OperatingSystem.IsLinux();
     CanAllocate = OperatingSystem.IsLinux() && !readOnly;
     CanSyncRange = OperatingSystem.IsLinux();
+    CanPunch = OperatingSystem.IsLinux() && !readOnly;
     if (OperatingSystem.IsLinux())
       Descriptors = OpenDescriptors((int)handle.DangerousGetHandle(), readOnly ? ReadOnlyCloseOnExec : ReadWriteCloseOnExec);
   }
@@ -379,6 +386,55 @@ internal sealed unsafe class LocalContainerDevice : IContainerDevice
           continue;
         // The file system cannot preallocate, or the disk is full: writes allocate as they go, and fail when full.
         CanAllocate = error != NotSupported && error != NotImplemented;
+        return;
+      }
+    }
+    catch (Exception e) when (e is EntryPointNotFoundException or DllNotFoundException)
+    {
+      CanAllocate = false;
+    }
+  }
+
+  public bool SupportsPunch => CanPunch;
+
+  /// <summary><c>fallocate</c> with <c>FALLOC_FL_PUNCH_HOLE</c> on Linux; nothing elsewhere.</summary>
+  public void Punch(long offset, long length)
+  {
+    if (!CanPunch || length <= 0)
+      return;
+    try
+    {
+      while (FAllocate(Handle, PunchHole | KeepSize, offset, length) != 0)
+      {
+        var error = Marshal.GetLastPInvokeError();
+        if (error == Interrupted)
+          continue;
+        if (error is NotSupported or NotImplemented)
+          CanPunch = false;
+        return;
+      }
+    }
+    catch (Exception e) when (e is EntryPointNotFoundException or DllNotFoundException)
+    {
+      CanPunch = false;
+    }
+  }
+
+  /// <summary><c>fallocate</c> with <c>FALLOC_FL_KEEP_SIZE</c> on Linux; nothing elsewhere.</summary>
+  public void Preallocate(long offset, long length)
+  {
+    if (!CanAllocate || length <= 0)
+      return;
+    try
+    {
+      while (FAllocate(Handle, KeepSize, offset, length) != 0)
+      {
+        var error = Marshal.GetLastPInvokeError();
+        if (error == Interrupted)
+          continue;
+        // A full disk fails the write that needs the space, by itself.
+        if (error is NotSupported or NotImplemented)
+          CanAllocate = false;
         return;
       }
     }

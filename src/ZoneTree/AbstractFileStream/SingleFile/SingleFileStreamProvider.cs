@@ -115,6 +115,10 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
   // The end of the space the device holds allocated, and whether reserving more still works.
   long ReservedEnd;
 
+  // Ranges whose blocks may be holes: punched in this session, or free when the container opened, which a former
+  // session may have punched. Space taken from them is allocated again before its first write. Sorted, disjoint.
+  readonly List<Extent> Holes = new();
+
   volatile Exception Failure;
 
   volatile bool IsDisposed;
@@ -345,6 +349,8 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
     }
     SessionStartSequence = LastSequence;
     ReservedEnd = Device.Length;
+    if (Options.PunchThreshold > 0 && Device.SupportsPunch)
+      Holes.AddRange(Allocator.FreeRanges);
     TruncateFreeTail();
   }
 
@@ -771,14 +777,63 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
     while (done < InFlight.Count && InFlight[done].LastSequence <= DurableSequence)
       ++done;
     InFlight.RemoveRange(0, done);
-    var released = false;
+    List<Extent> released = null;
     while (PendingFrees.Count > 0 && PendingFrees.Peek().Sequence <= DurableSequence)
     {
-      Allocator.Release(PendingFrees.Dequeue().Extent);
-      released = true;
+      var extent = PendingFrees.Dequeue().Extent;
+      Allocator.Release(extent);
+      (released ??= new()).Add(extent);
     }
-    if (released)
-      TruncateFreeTail();
+    if (released == null)
+      return;
+    TruncateFreeTail();
+    foreach (var extent in released)
+      Punch(extent);
+  }
+
+  /// <summary>
+  /// Punches a free extent out of the file when it is large enough and below the used end; beyond it, the space is
+  /// kept allocated for appends. The caller holds the metadata lock, and the extent's release is durable: nothing
+  /// the journal can bring back refers to its blocks.
+  /// </summary>
+  void Punch(Extent extent)
+  {
+    if (Options.PunchThreshold == 0 || extent.Length < Options.PunchThreshold || !Device.SupportsPunch ||
+        extent.Offset >= Allocator.End)
+      return;
+    Device.Punch(extent.Offset, extent.Length);
+    var index = 0;
+    while (index < Holes.Count && Holes[index].Offset < extent.Offset)
+      ++index;
+    Holes.Insert(index, extent);
+  }
+
+  /// <summary>
+  /// Allocates the blocks of space taken from the allocator that may be holes, before its first write: a write into
+  /// a hole allocates, and a sync then waits for the file system to order that metadata. The caller holds the
+  /// metadata lock.
+  /// </summary>
+  void Refill(Extent extent)
+  {
+    for (var i = 0; i < Holes.Count && Holes.Count > 0;)
+    {
+      var hole = Holes[i];
+      if (hole.End <= extent.Offset)
+      {
+        ++i;
+        continue;
+      }
+      if (hole.Offset >= extent.End)
+        break;
+      var start = Math.Max(hole.Offset, extent.Offset);
+      var end = Math.Min(hole.End, extent.End);
+      Device.Preallocate(start, end - start);
+      Holes.RemoveAt(i);
+      if (hole.Offset < start)
+        Holes.Insert(i++, new Extent(hole.Offset, start - hole.Offset));
+      if (end < hole.End)
+        Holes.Insert(i++, new Extent(end, hole.End - end));
+    }
   }
 
   /// <summary>The space kept allocated beyond the used end: an eighth of it, within the limits.</summary>
@@ -823,6 +878,14 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
       throw;
     }
     ReservedEnd = Math.Min(ReservedEnd, target);
+    for (var i = Holes.Count - 1; i >= 0 && Holes[i].End > target; --i)
+    {
+      var hole = Holes[i];
+      if (hole.Offset >= target)
+        Holes.RemoveAt(i);
+      else
+        Holes[i] = new Extent(hole.Offset, target - hole.Offset);
+    }
   }
 
   /// <summary>
@@ -881,6 +944,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
       var snapshot = Mirror.SerializeSnapshot(generation);
       var size = ContainerFormat.AlignUp(snapshot.Length);
       var region = Allocator.Allocate(size, size);
+      Refill(region);
       ReserveSpace();
       WriteDurably(region.Offset, snapshot);
       var header = new ContainerHeader
@@ -904,6 +968,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
       Group.Reset();
       NextGroupNumber = 0;
       CheckpointWanted = false;
+      // The old snapshot is not punched: it stays intact, for the damage checks, until space is reused.
       Allocator.Release(old);
       // The snapshot holds every record, so every record is durable now, and the extents they freed are free.
       MarkDurable(LastSequence);
@@ -1042,12 +1107,15 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
           var taken = Allocator.TryTakeAt(tail, size);
           if (taken > 0)
           {
+            Refill(new Extent(tail, taken));
             inode.AddExtent(new Extent(tail, taken));
             continue;
           }
         }
         var minimum = Math.Min(size, Math.Max(16 * ContainerFormat.BlockSize, size / 4));
-        inode.AddExtent(Allocator.Allocate(size, minimum));
+        var extent = Allocator.Allocate(size, minimum);
+        Refill(extent);
+        inode.AddExtent(extent);
       }
       ReserveSpace();
     }
@@ -1573,6 +1641,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
     {
       ThrowIfFailed();
       target = Allocator.Allocate(size, size);
+      Refill(target);
       ReserveSpace();
     }
     var buffer = ArrayPool<byte>.Shared.Rent((int)Math.Min(1 << 20, Math.Max(1, inode.Length)));

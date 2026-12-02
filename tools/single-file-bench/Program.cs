@@ -38,6 +38,7 @@ var scenarios = new (string Name, Func<IFileStreamProvider, (string Metric, doub
   ("wal-under-load", provider => WalUnderLoad(provider, 2L << 30)),
   ("mapped-wal", provider => MappedWal(provider, 2000)),
   ("mapped-wal-under-load", provider => MappedWalUnderLoad(provider, 2L << 30)),
+  ("space", Space),
 };
 
 var results = new Dictionary<(string Metric, string Kind), List<double>>();
@@ -87,7 +88,11 @@ foreach (var metric in metrics)
   {
     if (kind == "local")
       return run(new LocalFileStreamProvider());
-    using var container = SingleFileStreamProvider.Open(Path.Combine(root, "container.ztdb"));
+    // SINGLEFILE_PUNCH sets the punch threshold in bytes, 0 for none.
+    var options = new SingleFileOptions();
+    if (long.TryParse(Environment.GetEnvironmentVariable("SINGLEFILE_PUNCH"), out var punch))
+      options.PunchThreshold = punch;
+    using var container = SingleFileStreamProvider.Open(Path.Combine(root, "container.ztdb"), options);
     return run(container);
   }
   finally
@@ -211,6 +216,46 @@ const int TailSize = 64 << 10;
   var result = MappedCommits(provider, () => Volatile.Read(ref done) == 0, "loaded mapped wal");
   merge.Wait();
   return [.. result, ("loaded mapped merge MB/s", mergeSize / 1e6 / mergeTime.Elapsed.TotalSeconds)];
+}
+
+// Disk space: 64 segment files of 16 MiB, every other one deleted, then 32 new ones written into the freed space.
+(string, double)[] Space(IFileStreamProvider provider)
+{
+  var chunk = new byte[1 << 20];
+  new Random(5).NextBytes(chunk);
+  void Write(string name)
+  {
+    using var stream = Create(provider, name);
+    for (var i = 0; i < 16; ++i)
+      stream.Write(chunk);
+    stream.Flush(true);
+  }
+  for (var i = 0; i < 64; ++i)
+    Write($"segment{i}");
+  for (var i = 0; i < 64; i += 2)
+    provider.DeleteFile(PathOf($"segment{i}"));
+  provider.SyncDirectory(root);
+  var deleted = Allocated(root);
+  var sw = Stopwatch.StartNew();
+  for (var i = 0; i < 32; ++i)
+    Write($"new{i}");
+  var reuse = 512 / sw.Elapsed.TotalSeconds;
+  var reused = Allocated(root);
+  return [
+    ("space MiB on disk, 512 live", deleted / 1048576.0),
+    ("space reuse MB/s", reuse),
+    ("space MiB on disk, 1024 live", reused / 1048576.0),
+  ];
+}
+
+// The disk space a directory's files use: du's allocated bytes.
+static long Allocated(string directory)
+{
+  var info = new ProcessStartInfo("du", ["-sB1", directory]) { RedirectStandardOutput = true };
+  using var du = Process.Start(info)!;
+  var output = du.StandardOutput.ReadToEnd();
+  du.WaitForExit();
+  return long.Parse(output.Split('\t')[0], System.Globalization.CultureInfo.InvariantCulture);
 }
 
 // A disk segment: large appends through a 4 KiB stream buffer, flushed to the OS per 4 MiB block, synced at the end.

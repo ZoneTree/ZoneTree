@@ -87,11 +87,15 @@ Dispose the trees before the container. A second process that opens the containe
   with its length and name. After a power loss, a file never shows bytes it did not write: an appended length is
   trusted only while the appended bytes match the hash its journal record holds.
 - **Cost of a sync.** One physical file means one sync can wait for other files' unsynced data. When other files
-  have much of it, a sync of a small file instead writes that file's range and the journal durably by themselves
-  (`RWF_DSYNC` on Linux), and the container preallocates its space so such writes need no file system metadata.
+  have much of it, a sync of a small file instead syncs that file's range by itself (on Linux, `msync` over a
+  mapping of the range, which the kernel serves as an `fdatasync` of that range; a memory-mapped WAL tail
+  included) and writes its journal records durably (`RWF_DSYNC`), the two at once. The container preallocates
+  its space, so such syncs wait for no file system metadata of other files' writes.
 - **Free space.** Space of deleted and truncated files is reused once their release is durable, and the file
-  shrinks when its free tail grows past `SingleFileOptions.TruncateThreshold`. Live data is not relocated: copy
-  the trees into a new container to compact one.
+  shrinks when its free tail grows past `SingleFileOptions.TruncateThreshold`. With
+  `SingleFileOptions.PunchThreshold`, freed extents of that size are punched out of the file (`fallocate` on
+  Linux), so its disk use follows its live data. Live data is not relocated: copy the trees into a new container
+  to compact one.
 - **Read-only.** `SingleFileStreamProvider.OpenReadOnly` takes a shared lock instead: read-only opens share the
   container, and a writer and they exclude each other. It writes nothing, not even the recovery of a crashed
   session, which it does in memory; whatever would change the container throws `UnauthorizedAccessException`.

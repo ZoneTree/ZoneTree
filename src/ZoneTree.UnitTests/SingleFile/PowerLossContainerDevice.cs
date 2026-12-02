@@ -221,6 +221,40 @@ internal sealed class PowerLossContainerDevice : IContainerDevice
     AfterDurableChange?.Invoke(this);
   }
 
+  public bool SupportsPunch { get; set; } = true;
+
+  public int PunchCount { get; private set; }
+
+  public int PreallocateCount { get; private set; }
+
+  /// <summary>
+  /// A punched range reads as zeros at once and after any power loss: the harshest outcome, which exposes a punch
+  /// of blocks that a durable record still refers to.
+  /// </summary>
+  public void Punch(long offset, long length)
+  {
+    lock (SyncRoot)
+    {
+      ThrowIfDisposed();
+      var end = Math.Min(offset + length, liveLength);
+      if (end > offset)
+        live.AsSpan((int)offset, (int)(end - offset)).Clear();
+      var durableEnd = Math.Min(offset + length, durableLength);
+      if (durableEnd > offset)
+        durable.AsSpan((int)offset, (int)(durableEnd - offset)).Clear();
+      ++PunchCount;
+    }
+  }
+
+  public void Preallocate(long offset, long length)
+  {
+    lock (SyncRoot)
+    {
+      ThrowIfDisposed();
+      ++PreallocateCount;
+    }
+  }
+
   public void SetLength(long length)
   {
     lock (SyncRoot)

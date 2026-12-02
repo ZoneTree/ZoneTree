@@ -57,6 +57,15 @@ internal interface IContainerDevice : IDisposable
   /// </summary>
   void Reserve(long length);
 
+  /// <summary>Whether <see cref="Punch"/> frees blocks.</summary>
+  bool SupportsPunch { get; }
+
+  /// <summary>Frees the blocks of a range, which then reads as zeros, keeping the file's size. Only a hint.</summary>
+  void Punch(long offset, long length);
+
+  /// <summary>Allocates the blocks of a range inside the file, keeping its size. Only a hint.</summary>
+  void Preallocate(long offset, long length);
+
   /// <summary>
   /// Maps a range of the file for reading and writing, or returns null when the device cannot map. The range lies
   /// within the file.
