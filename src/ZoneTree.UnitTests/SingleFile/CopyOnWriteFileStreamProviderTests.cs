@@ -8,6 +8,7 @@ namespace ZoneTree.UnitTests.SingleFile;
 /// A copy-on-write view of a read-only container: changes are visible through the view, live in memory, and never
 /// reach the container, also when a tree that a crash left behind opens through it.
 /// </summary>
+[HangTimeout(120)]
 public sealed class CopyOnWriteFileStreamProviderTests
 {
   static byte[] Pattern(int length, int seed)

@@ -1426,7 +1426,9 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
       {
         // The two durable writes need no order, since recovery checks a claim against its bytes. Behind other
         // files' writes each waits for the device to flush them, so the journal worker writes the journal meanwhile.
-        var overlap = needJournal && end > start;
+        // The worker takes the sync gate and the metadata lock, so a caller that holds either, which only a
+        // device's callback into the provider can, syncs the journal itself instead of waiting for the worker.
+        var overlap = needJournal && end > start && !Monitor.IsEntered(SyncGate) && !Monitor.IsEntered(MetaLock);
         if (overlap)
           RequestJournalSync(sequence);
         if (end > start)

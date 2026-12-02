@@ -11,6 +11,7 @@ namespace ZoneTree.UnitTests.SingleFile;
 /// <remarks>
 /// Each test runs in the sync modes of <see cref="SingleFileTestOptions.For"/>, so every sync path is covered.
 /// </remarks>
+[HangTimeout(120)]
 public sealed class SingleFilePowerLossTests
 {
   /// <summary>
@@ -659,6 +660,37 @@ public sealed class SingleFilePowerLossTests
       if (reopened.FileExists("merge"))
         ReadFrames(reopened, "merge", 2);
     }
+  }
+
+  [Test]
+  public void AFileSyncFromInsideAJournalWriteDoesNotWaitForTheJournalWorker()
+  {
+    // A journal write holds the sync gate, which the journal worker needs; a device that calls back into the
+    // provider then, as this hook does, syncs a file whose range sync would hand its journal to the worker.
+    Mode = "range";
+    var device = SingleFileTestOptions.Device(Mode);
+    using var provider = Open(device);
+    using var wal = provider.CreateFileStream("wal", FileMode.Create, FileAccess.Write, FileShare.None, 0);
+    wal.Write(Frame(1, 0, 1));
+    wal.Flush(true);
+    var images = new List<PowerLossContainerDevice>();
+    var inside = false;
+    device.BeforeDurableChange = d =>
+    {
+      if (inside)
+        return;
+      inside = true;
+      wal.Write(Frame(1, 1, 1));
+      wal.Flush(true);
+      images.Add(d.SimulatePowerLoss());
+    };
+    provider.CreateDirectory("d");
+    provider.SyncDirectory("");
+    device.BeforeDurableChange = null;
+    Assert.That(inside, Is.True);
+    Assert.That(images, Has.Count.EqualTo(1));
+    using var reopened = Open(images[0]);
+    Assert.That(ReadFrames(reopened, "wal", 1), Has.Length.EqualTo(2), "the inner sync made its commit durable");
   }
 
   [Test]

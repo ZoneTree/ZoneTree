@@ -4,6 +4,7 @@ using ZoneTree.Exceptions;
 
 namespace ZoneTree.UnitTests.SingleFile;
 
+[HangTimeout(120)]
 public sealed class SingleFileContainerTests
 {
   static byte[] Pattern(int length, int seed)

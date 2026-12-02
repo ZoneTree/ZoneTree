@@ -8,6 +8,7 @@ namespace ZoneTree.UnitTests.SingleFile;
 /// ZoneTree trees on a single-file container: transactional trees with a shared WAL, and a private-WAL tree beside
 /// them, through writes, merges, reopening, crashes of the process and power losses.
 /// </summary>
+[HangTimeout(120)]
 public sealed class SingleFileZoneTreeTests
 {
   static ZoneTreeFactory<int, int> Factory(IFileStreamProvider provider, string directory = "data",

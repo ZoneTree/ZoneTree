@@ -13,6 +13,7 @@ namespace ZoneTree.UnitTests.SingleFile;
 [TestFixture("container")]
 [TestFixture("container-file")]
 [TestFixture("copy-on-write")]
+[HangTimeout(120)]
 public sealed class FileStreamProviderContractTests
 {
   readonly string Kind;

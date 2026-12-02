@@ -6,6 +6,7 @@ using ZoneTree.Exceptions;
 namespace ZoneTree.UnitTests.SingleFile;
 
 /// <summary>Replays handcrafted journals: torn groups, gaps, and damage that no crash explains.</summary>
+[HangTimeout(120)]
 public sealed class JournalReplayTests
 {
   const long Epoch = 3;
