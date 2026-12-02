@@ -72,6 +72,15 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
   // Sealed groups whose durability is not known yet, in journal order.
   readonly List<SealedGroup> InFlight = new();
 
+  // The journal worker: a thread that makes the journal durable while a file sync writes its own bytes durably.
+  readonly object WorkerLock = new();
+
+  Thread Worker;
+
+  long WorkerRequested;
+
+  bool WorkerStopping;
+
   JournalState Mirror;
 
   ContainerHeader Header;
@@ -579,6 +588,79 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
       WriteGroupsDurably();
       CheckpointIfWanted();
     }
+  }
+
+  /// <summary>
+  /// Asks the journal worker to make every record up to the sequence number durable, so that the caller can write
+  /// its own bytes durably meanwhile. The worker is a thread of its own, not a pool thread, so callers that fill the
+  /// pool cannot starve it.
+  /// </summary>
+  void RequestJournalSync(long sequence)
+  {
+    lock (WorkerLock)
+    {
+      if (sequence > WorkerRequested)
+        WorkerRequested = sequence;
+      if (Worker == null && !WorkerStopping)
+      {
+        Worker = new Thread(WorkerLoop) { IsBackground = true, Name = "ZoneTree single-file journal" };
+        Worker.Start();
+      }
+      Monitor.PulseAll(WorkerLock);
+    }
+  }
+
+  /// <summary>Waits until the records up to the sequence number are durable, or syncs them here if the worker cannot.</summary>
+  void WaitJournalSync(long sequence)
+  {
+    lock (WorkerLock)
+    {
+      while (Volatile.Read(ref DurableSequence) < sequence && Failure == null && !WorkerStopping && Worker != null)
+        Monitor.Wait(WorkerLock);
+    }
+    SyncJournal(sequence);
+  }
+
+  void WorkerLoop()
+  {
+    while (true)
+    {
+      long target;
+      lock (WorkerLock)
+      {
+        // A failed provider stays failed: the worker sleeps instead of retrying.
+        while ((WorkerRequested <= Volatile.Read(ref DurableSequence) || Failure != null) && !WorkerStopping)
+          Monitor.Wait(WorkerLock);
+        if (WorkerStopping)
+        {
+          Monitor.PulseAll(WorkerLock);
+          return;
+        }
+        target = WorkerRequested;
+      }
+      try
+      {
+        SyncJournal(target);
+      }
+      catch (Exception)
+      {
+        // SyncJournal records the failure; the waiters see it and throw it.
+      }
+      lock (WorkerLock)
+        Monitor.PulseAll(WorkerLock);
+    }
+  }
+
+  void StopWorker()
+  {
+    Thread worker;
+    lock (WorkerLock)
+    {
+      WorkerStopping = true;
+      worker = Worker;
+      Monitor.PulseAll(WorkerLock);
+    }
+    worker?.Join();
   }
 
   /// <summary>Syncs the whole container: every write and every record so far.</summary>
@@ -1214,6 +1296,11 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
       }
       else
       {
+        // The two durable writes need no order, since recovery checks a claim against its bytes. Behind other
+        // files' writes each waits for the device to flush them, so the journal worker writes the journal meanwhile.
+        var overlap = needJournal && dirty > 0;
+        if (overlap)
+          RequestJournalSync(sequence);
         if (dirty > 0)
         {
           inode.Rw.EnterReadLock();
@@ -1227,7 +1314,9 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
           }
           Interlocked.Add(ref UnsyncedBytes, -dirty);
         }
-        if (needJournal)
+        if (overlap)
+          WaitJournalSync(sequence);
+        else if (needJournal)
           SyncJournal(sequence);
       }
       PublishSync(inode, length, writes);
@@ -1890,6 +1979,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
   {
     if (IsDisposed)
       return;
+    StopWorker();
     try
     {
       if (Failure == null && Volatile.Read(ref LastSequence) > SessionStartSequence)

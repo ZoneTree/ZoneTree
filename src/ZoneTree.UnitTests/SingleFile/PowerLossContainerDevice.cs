@@ -12,8 +12,9 @@ namespace ZoneTree.UnitTests.SingleFile;
 /// before that may keep each 512-byte sector of it or not, and the file's old or new length.
 /// </para>
 /// <para>
-/// Hooks run under the device's lock before and after each durable change, so a test can capture the images a
-/// power loss would leave during and after every sync.
+/// Hooks run before and after each durable change, and after each write, outside the device's lock, so a test can
+/// capture the images a power loss or a crash would leave during and after every sync, and start I/O on other
+/// threads meanwhile.
 /// </para>
 /// </remarks>
 internal sealed class PowerLossContainerDevice : IContainerDevice
@@ -113,8 +114,10 @@ internal sealed class PowerLossContainerDevice : IContainerDevice
       ThrowIfDisposed();
       WriteLive(offset, buffer);
       ++WriteCount;
-      AfterWrite?.Invoke(this);
     }
+    // Outside the lock, as the durable hooks: a hook that takes a lock of the test before the device's lock would
+    // otherwise deadlock with a hook on another thread.
+    AfterWrite?.Invoke(this);
   }
 
   void WriteLive(long offset, ReadOnlySpan<byte> buffer)
@@ -137,7 +140,11 @@ internal sealed class PowerLossContainerDevice : IContainerDevice
       ThrowIfDisposed();
       WriteLive(offset, buffer);
       ++WriteCount;
-      BeforeDurableChange?.Invoke(this);
+    }
+    // The hooks run outside the lock, so that I/O they start on other threads can proceed, as on a real device.
+    BeforeDurableChange?.Invoke(this);
+    lock (SyncRoot)
+    {
       if (FailSync?.Invoke() == true)
         throw new IOException("Simulated durable write failure.");
       var end = offset + buffer.Length;
@@ -146,8 +153,8 @@ internal sealed class PowerLossContainerDevice : IContainerDevice
       if (end > durableLength)
         durableLength = end;
       ++WriteThroughCount;
-      AfterDurableChange?.Invoke(this);
     }
+    AfterDurableChange?.Invoke(this);
   }
 
   void PersistSector(long sector)
@@ -165,11 +172,13 @@ internal sealed class PowerLossContainerDevice : IContainerDevice
   public void Sync()
   {
     lock (SyncRoot)
-    {
       ThrowIfDisposed();
-      BeforeDurableChange?.Invoke(this);
+    BeforeDurableChange?.Invoke(this);
+    lock (SyncRoot)
+    {
       if (FailSync?.Invoke() == true)
         throw new IOException("Simulated sync failure.");
+      // A real sync covers at least the writes completed before it began; this one covers every write so far.
       foreach (var sector in dirtySectors.ToArray())
         PersistSector(sector);
       if (liveLength < durableLength)
@@ -179,8 +188,8 @@ internal sealed class PowerLossContainerDevice : IContainerDevice
       }
       durableLength = liveLength;
       ++SyncCount;
-      AfterDurableChange?.Invoke(this);
     }
+    AfterDurableChange?.Invoke(this);
   }
 
   public void SetLength(long length)
