@@ -115,6 +115,10 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
   // The end of the space the device holds allocated, and whether reserving more still works.
   long ReservedEnd;
 
+  // The mappings of files that live, under the metadata lock: on a device that cannot resize a mapped file
+  // (Windows), the free tail waits for them to end before the file shrinks.
+  int LiveMappings;
+
   // Ranges whose blocks may be holes: punched in this session, or free when the container opened, which a former
   // session may have punched. Space taken from them is allocated again before its first write. Sorted, disjoint.
   readonly List<Extent> Holes = new();
@@ -861,9 +865,14 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
     ReservedEnd = target;
   }
 
-  /// <summary>Shrinks the file when its free tail, beyond the space kept allocated, reaches the threshold.</summary>
+  /// <summary>
+  /// Shrinks the file when its free tail, beyond the space kept allocated, reaches the threshold. On a device that
+  /// cannot resize a mapped file (Windows), it waits while a mapping lives: a later release of freed space shrinks it.
+  /// </summary>
   void TruncateFreeTail()
   {
+    if (LiveMappings > 0 && !Device.CanResizeWhileMapped)
+      return;
     var physical = Device.Length;
     var target = Allocator.End + (Options.MaximumPreallocation == 0 ? 0 : Slack(Allocator.End));
     if (physical - target < Options.TruncateThreshold)
@@ -1596,6 +1605,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
       {
         ++inode.OpenCount;
         ++inode.MapCount;
+        ++LiveMappings;
         inode.MappedLength = Math.Max(inode.MappedLength, length);
       }
       FileMapping mapping = null;
@@ -1622,6 +1632,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
       return;
     lock (MetaLock)
     {
+      --LiveMappings;
       if (--inode.MapCount == 0)
         inode.MappedLength = 0;
       if (--inode.OpenCount == 0 && inode.Name == null)

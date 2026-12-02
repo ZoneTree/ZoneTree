@@ -223,6 +223,9 @@ internal sealed class PowerLossContainerDevice : IContainerDevice
 
   public bool SupportsPunch { get; set; } = true;
 
+  // It maps nothing, so a resize never meets a mapping.
+  public bool CanResizeWhileMapped => true;
+
   public int PunchCount { get; private set; }
 
   public int PreallocateCount { get; private set; }

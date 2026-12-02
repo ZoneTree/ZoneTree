@@ -366,6 +366,8 @@ internal sealed unsafe class LocalContainerDevice : IContainerDevice
     Stream.SetLength(length);
   }
 
+  public bool CanResizeWhileMapped => !OperatingSystem.IsWindows();
+
   /// <summary>
   /// <c>fallocate</c> on Linux. The new blocks are unwritten extents: the first write converts them after its data is
   /// on the disk, which needs no ordering against other data, unlike a write that allocates.

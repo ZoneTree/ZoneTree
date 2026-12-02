@@ -71,4 +71,10 @@ internal interface IContainerDevice : IDisposable
   /// within the file.
   /// </summary>
   FileMapping Map(long offset, int length, Action release);
+
+  /// <summary>
+  /// Whether <see cref="SetLength"/> works while a mapping of the file lives. Windows refuses to change the size of
+  /// a file that has a mapped view; Linux and macOS allow it.
+  /// </summary>
+  bool CanResizeWhileMapped { get; }
 }

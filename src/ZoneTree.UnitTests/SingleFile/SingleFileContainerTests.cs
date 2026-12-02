@@ -616,4 +616,116 @@ public sealed class SingleFileContainerTests
       WriteFile(reopened, "a", new byte[] { 1 });
     }
   }
+
+  /// <summary>
+  /// The real device, refusing to resize the file while a mapping of it lives, as Windows does
+  /// (ERROR_USER_MAPPED_FILE), so the test runs that rule on any system.
+  /// </summary>
+  sealed class NoResizeWhileMappedDevice(LocalContainerDevice inner) : IContainerDevice
+  {
+    int liveMappings;
+
+    public int RefusedResizes;
+
+    public string Path => inner.Path;
+
+    public long Length => inner.Length;
+
+    public int Read(long offset, Span<byte> buffer) => inner.Read(offset, buffer);
+
+    public void Write(long offset, ReadOnlySpan<byte> buffer) => inner.Write(offset, buffer);
+
+    public bool SupportsWriteThrough => inner.SupportsWriteThrough;
+
+    public void WriteThrough(long offset, ReadOnlySpan<byte> buffer) => inner.WriteThrough(offset, buffer);
+
+    public void Sync() => inner.Sync();
+
+    public bool SupportsRangeSync => inner.SupportsRangeSync;
+
+    public void SyncRange(long offset, long length) => inner.SyncRange(offset, length);
+
+    public void SetLength(long length)
+    {
+      if (Volatile.Read(ref liveMappings) > 0)
+      {
+        Interlocked.Increment(ref RefusedResizes);
+        throw new IOException("The requested operation cannot be performed on a file with a user-mapped section open.");
+      }
+      inner.SetLength(length);
+    }
+
+    public void Reserve(long length) => inner.Reserve(length);
+
+    public bool SupportsPunch => inner.SupportsPunch;
+
+    public void Punch(long offset, long length) => inner.Punch(offset, length);
+
+    public void Preallocate(long offset, long length) => inner.Preallocate(offset, length);
+
+    public FileMapping Map(long offset, int length, Action release)
+    {
+      Interlocked.Increment(ref liveMappings);
+      FileMapping mapping = null;
+      try
+      {
+        mapping = inner.Map(offset, length, () =>
+        {
+          Interlocked.Decrement(ref liveMappings);
+          release();
+        });
+      }
+      finally
+      {
+        if (mapping == null)
+          Interlocked.Decrement(ref liveMappings);
+      }
+      return mapping;
+    }
+
+    public bool CanResizeWhileMapped => false;
+
+    public void Dispose() => inner.Dispose();
+  }
+
+  [Test]
+  public void TheFreeTailWaitsForMappingsWhereAMappedFileCannotResize()
+  {
+    var directory = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "zt-single-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(directory);
+    try
+    {
+      var device = new NoResizeWhileMappedDevice(LocalContainerDevice.Open(System.IO.Path.Combine(directory, "mapped.ztdb"), createIfMissing: true));
+      using var provider = SingleFileStreamProvider.Open(device, SingleFileTestOptions.Small());
+      var stream = provider.CreateFileStream("tail", FileMode.Create, FileAccess.ReadWrite, FileShare.None, 0);
+      stream.Write(new byte[8192]);
+      stream.Flush(true);
+      var mapping = ((IMappableFileStream)stream).MapPrefix(8192);
+      Assert.That(mapping, Is.Not.Null);
+      for (var i = 0; i < 10; ++i)
+        WriteFile(provider, $"f{i}", Pattern(200_000, i));
+      var grown = provider.ContainerLength;
+      for (var i = 0; i < 10; ++i)
+        provider.DeleteFile($"f{i}");
+      // The free tail is past the threshold, but the mapping lives: the container waits instead of failing.
+      provider.SyncDirectory("");
+      Assert.That(device.RefusedResizes, Is.Zero);
+      Assert.That(provider.ContainerLength, Is.EqualTo(grown));
+      mapping.View.Dispose();
+      mapping.File.Dispose();
+      mapping.Released();
+      stream.Dispose();
+      // The next release of freed space shrinks it.
+      WriteFile(provider, "next", Pattern(100_000, 11));
+      provider.DeleteFile("next");
+      provider.SyncDirectory("");
+      Assert.That(device.RefusedResizes, Is.Zero);
+      Assert.That(provider.ContainerLength, Is.LessThan(grown / 4));
+      provider.CheckConsistency();
+    }
+    finally
+    {
+      Directory.Delete(directory, true);
+    }
+  }
 }
