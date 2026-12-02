@@ -37,6 +37,7 @@ Pass the provider to the `ZoneTreeFactory` constructor. `SetDataDirectory()` cho
 | Default / `LocalFileStreamProvider` | Local filesystem. | Files outlive the tree and process when retained by the underlying storage. | Persistent application data. |
 | `InMemoryFileStreamProvider` | Process memory. | Files remain while the same provider instance retains them. | Tests, temporary indexes, replayable jobs. |
 | `SingleFileStreamProvider` | One container file on the local filesystem. | Like local files; the whole tree, or several trees, is one file. | Applications that want a database to be one file. |
+| `CopyOnWriteFileStreamProvider` | Another provider, read only, and process memory for changes. | Changes last while the instance does; the base never changes. | Opening trees on storage that must not change. |
 | Custom `IFileStreamProvider` | Defined by the application. | Defined by its persistence and replacement semantics. | Specialized storage or fault-injection harnesses. |
 
 ## Use the default local provider
@@ -91,8 +92,13 @@ Dispose the trees before the container. A second process that opens the containe
 - **Free space.** Space of deleted and truncated files is reused once their release is durable, and the file
   shrinks when its free tail grows past `SingleFileOptions.TruncateThreshold`. Live data is not relocated: copy
   the trees into a new container to compact one.
-- **Limits.** One process at a time; `FileShare` is not enforced between streams of the same provider; buffered
-  writes of all files serialize in the kernel on the container's one inode.
+- **Read-only.** `SingleFileStreamProvider.OpenReadOnly` takes a shared lock instead: read-only opens share the
+  container, and a writer and they exclude each other. It writes nothing, not even the recovery of a crashed
+  session, which it does in memory; whatever would change the container throws `UnauthorizedAccessException`.
+  Loading a tree that a crash left behind writes, so open such trees on a
+  `CopyOnWriteFileStreamProvider` over the read-only container: it keeps every change in memory.
+- **Limits.** One writing process at a time; `FileShare` is not enforced between streams of the same provider;
+  buffered writes of all files serialize in the kernel on the container's one inode.
 
 ## RAM-backed files and provider lifetime
 

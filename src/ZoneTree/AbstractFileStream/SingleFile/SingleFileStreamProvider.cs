@@ -44,6 +44,11 @@ namespace ZoneTree.AbstractFileStream.SingleFile;
 /// <see cref="FileShare"/> is not enforced between the streams of one provider, and a file that is deleted while a
 /// stream holds it open stays readable and writable through that stream until it closes, as on Linux.
 /// </para>
+/// <para>
+/// <b>Read-only</b>: <see cref="OpenReadOnly(string, SingleFileOptions)"/> writes nothing to the container, not even
+/// the recovery of a crashed session, which it does in memory only. Read-only opens share the container with each
+/// other, and exclude a writer.
+/// </para>
 /// </remarks>
 public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
 {
@@ -114,13 +119,17 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
 
   volatile bool IsDisposed;
 
+  /// <summary>Whether the provider was opened read-only: it writes nothing to the container.</summary>
+  public bool IsReadOnly { get; }
+
   /// <summary>The path of the container file.</summary>
   public string ContainerPath => Device.Path;
 
-  SingleFileStreamProvider(IContainerDevice device, SingleFileOptions options)
+  SingleFileStreamProvider(IContainerDevice device, SingleFileOptions options, bool readOnly)
   {
     Device = device;
     Options = options;
+    IsReadOnly = readOnly;
   }
 
   /// <summary>
@@ -154,12 +163,44 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
     return Open(device, options, () => DirectorySync.Flush(Path.GetDirectoryName(path)));
   }
 
+  /// <summary>
+  /// Opens an existing container read-only, with a shared lock: other read-only opens may share the container, and
+  /// an open for writing fails, as this one fails while a writer holds the container.
+  /// </summary>
+  /// <remarks>
+  /// The provider writes nothing to the container. After a crash, it recovers the files in memory only, as a
+  /// writable open would recover them, and leaves the durable recovery to the next writable open. Streams of
+  /// existing files open with any access, but whatever would change the container throws
+  /// <see cref="UnauthorizedAccessException"/>: writing, setting a length, creating, deleting or renaming files, and
+  /// creating or deleting directories. A sync has nothing to do.
+  /// </remarks>
+  /// <param name="path">The path of the container file.</param>
+  /// <param name="options">The options, or null for the defaults.</param>
+  /// <exception cref="FileNotFoundException">The container does not exist.</exception>
+  /// <exception cref="IOException">Another process holds the container open for writing.</exception>
+  /// <exception cref="SingleFileCorruptionException">The container is damaged.</exception>
+  public static SingleFileStreamProvider OpenReadOnly(string path, SingleFileOptions options = null)
+  {
+    ArgumentNullException.ThrowIfNull(path);
+    path = Path.GetFullPath(path);
+    if (!File.Exists(path))
+      throw new FileNotFoundException($"The single-file container '{path}' does not exist.", path);
+    return OpenReadOnly(LocalContainerDevice.OpenReadOnly(path), options);
+  }
+
   /// <summary>Opens a container on a device, which the provider then owns.</summary>
   internal static SingleFileStreamProvider Open(IContainerDevice device, SingleFileOptions options, Action afterCreate = null)
+      => Open(device, options, readOnly: false, afterCreate);
+
+  /// <summary>Opens a container read-only on a device, which the provider then owns.</summary>
+  internal static SingleFileStreamProvider OpenReadOnly(IContainerDevice device, SingleFileOptions options)
+      => Open(device, options, readOnly: true, afterCreate: null);
+
+  static SingleFileStreamProvider Open(IContainerDevice device, SingleFileOptions options, bool readOnly, Action afterCreate)
   {
     options = options?.Clone() ?? new SingleFileOptions();
     options.Validate();
-    var provider = new SingleFileStreamProvider(device, options);
+    var provider = new SingleFileStreamProvider(device, options, readOnly);
     try
     {
       provider.Load(afterCreate);
@@ -190,8 +231,10 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
       // container whose slot 1 never got content was never completely created, and anything else is damage.
       if (!ContainerFormat.IsZero(slots.AsSpan((int)ContainerFormat.HeaderSlotSize)))
         throw ContainerFormat.Corrupt(Device.Path, "neither header slot is valid.");
+      // Read-only, the container is the empty one that a writable open would create.
       Initialize();
-      afterCreate?.Invoke();
+      if (!IsReadOnly)
+        afterCreate?.Invoke();
       return;
     }
     if (second == null || (first != null && first.Generation > second.Generation))
@@ -261,6 +304,17 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
     LastSequence = replay.LastSequence;
     DurableSequence = LastSequence;
     var recover = hasClaims || (!replay.EndsWithClose && replay.RecordCount > 0);
+    if (IsReadOnly)
+    {
+      // The verified lengths hold while nobody writes, and the shared lock keeps writers out; the next writable
+      // open recovers durably.
+      foreach (var file in Mirror.Files.Values)
+        AddLiveFile(file, lengths[file.Id]);
+      foreach (var directory in Mirror.Directories)
+        Directories.Add(directory);
+      SessionStartSequence = LastSequence;
+      return;
+    }
     if (recover)
     {
       // The records and the bytes the claims matched may be only in the page cache, after a crash of the process.
@@ -378,18 +432,21 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
     var snapshot = Mirror.SerializeSnapshot(Header.Generation);
     Header.SnapshotOffset = Header.JournalOffset + journalSize;
     Header.SnapshotLength = snapshot.Length;
-    // Writing the journal region once lets the file system allocate it now, so that the durable writes of journal
-    // groups later overwrite blocks in place.
-    var zeros = new byte[Math.Min(journalSize, 1 << 20)];
-    for (long position = 0; position < journalSize; position += zeros.Length)
-      Device.Write(Header.JournalOffset + position, zeros.AsSpan(0, (int)Math.Min(zeros.Length, journalSize - position)));
-    Device.Write(Header.SnapshotOffset, snapshot);
-    Device.Sync();
-    var header = Header.Serialize();
-    Device.Write(0, header);
-    Device.Sync();
-    Device.Write(ContainerFormat.HeaderSlotSize, header);
-    Device.Sync();
+    if (!IsReadOnly)
+    {
+      // Writing the journal region once lets the file system allocate it now, so that the durable writes of
+      // journal groups later overwrite blocks in place.
+      var zeros = new byte[Math.Min(journalSize, 1 << 20)];
+      for (long position = 0; position < journalSize; position += zeros.Length)
+        Device.Write(Header.JournalOffset + position, zeros.AsSpan(0, (int)Math.Min(zeros.Length, journalSize - position)));
+      Device.Write(Header.SnapshotOffset, snapshot);
+      Device.Sync();
+      var header = Header.Serialize();
+      Device.Write(0, header);
+      Device.Sync();
+      Device.Write(ContainerFormat.HeaderSlotSize, header);
+      Device.Sync();
+    }
     CurrentSlot = 0;
     Allocator = ExtentAllocator.FromUsed(
         new[]
@@ -462,6 +519,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
   long AppendOperations()
   {
     ThrowIfFailed();
+    ThrowIfReadOnly();
     var operations = Operations.Written;
     var opensGroup = !GroupOpen;
     var total = ContainerFormat.RecordHeaderSize + (opensGroup ? GroupStartSize : 0) + operations.Length +
@@ -796,7 +854,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
   {
     lock (MetaLock)
     {
-      if (!CheckpointWanted || Failure != null || IsDisposed)
+      if (!CheckpointWanted || Failure != null || IsDisposed || IsReadOnly)
         return;
       // The open group needs no durable write: the snapshot holds its records, and a crash before the new header
       // is durable leaves the old header, whose journal loses only records that no sync acknowledged.
@@ -917,6 +975,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
   {
     if (data.IsEmpty && !record)
       return;
+    ThrowIfReadOnly();
     if (record)
       EnsureJournalSpace();
     inode.Rw.EnterWriteLock();
@@ -1260,6 +1319,9 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
   /// </remarks>
   internal void SyncFile(ContainerInode inode)
   {
+    // Nothing of a read-only container changes, so all of it is as durable as it will be.
+    if (IsReadOnly)
+      return;
     EnsureJournalSpace();
     lock (inode.SyncLock)
     {
@@ -1348,6 +1410,12 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
   internal void SetLength(ContainerInode inode, long length)
   {
     ArgumentOutOfRangeException.ThrowIfNegative(length);
+    if (IsReadOnly)
+    {
+      if (length == Volatile.Read(ref inode.Length))
+        return;
+      ThrowIfReadOnly();
+    }
     EnsureJournalSpace();
     inode.Rw.EnterWriteLock();
     try
@@ -1437,7 +1505,8 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
   /// </remarks>
   internal FileMapping MapPrefix(ContainerInode inode, int length)
   {
-    if (length <= 0)
+    // A mapping is for writing, which a read-only container refuses at the first write instead.
+    if (length <= 0 || IsReadOnly)
       return null;
     EnsureJournalSpace();
     inode.Rw.EnterWriteLock();
@@ -1559,7 +1628,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
         }
         // A file that nobody writes keeps no spare capacity.
         if (!writable || inode.WriterCount > 0 || inode.Capacity <= ContainerFormat.AlignUp(inode.Length) ||
-            Failure != null)
+            Failure != null || IsReadOnly)
           return;
         var removed = inode.TrimTo(inode.Length);
         BeginOperations();
@@ -1607,6 +1676,10 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
       var exists = Names.TryGetValue(path, out inode);
       if (!exists && Directories.Contains(path))
         throw new UnauthorizedAccessException($"The path '{path}' is a directory.");
+      // Read-only, a stream opens only a file that exists, and never truncates it.
+      if (IsReadOnly && (!exists && mode != FileMode.Open && mode != FileMode.Truncate ||
+          exists && mode is FileMode.Create or FileMode.Truncate))
+        ThrowIfReadOnly();
       switch (mode)
       {
         case FileMode.CreateNew:
@@ -1742,6 +1815,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
         return;
       if (Names.ContainsKey(path))
         throw new IOException($"The path '{path}' is a file.");
+      ThrowIfReadOnly();
       BeginOperations();
       Operations.U8((byte)JournalOp.MakeDirectory);
       Operations.String(path);
@@ -1775,6 +1849,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
       ThrowIfUnusable();
       if (!Names.TryGetValue(path, out var inode))
         return;
+      ThrowIfReadOnly();
       BeginOperations();
       Operations.U8((byte)JournalOp.Unlink);
       Operations.String(path);
@@ -1796,6 +1871,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
         return;
       if (!recursive && (files.Length > 0 || directories.Length > 0))
         throw new IOException($"The directory '{path}' is not empty.");
+      ThrowIfReadOnly();
       BeginOperations();
       Operations.U8((byte)JournalOp.RemoveDirectory);
       Operations.String(path);
@@ -1859,6 +1935,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
         throw new FileNotFoundException($"Could not find file '{source}'.", source);
       if (source == destination)
         return;
+      ThrowIfReadOnly();
       Names.TryGetValue(destination, out var replaced);
       ContainerInode oldBackup = null;
       if (backup != null && replaced != null && backup != destination)
@@ -1901,6 +1978,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
         throw new FileNotFoundException($"Could not find file '{source}'.", source);
       if (Names.ContainsKey(destination))
         throw new IOException($"The file '{destination}' already exists.");
+      ThrowIfReadOnly();
       BeginOperations();
       OpLink(destination, file.Id);
       AppendOperations();
@@ -1955,6 +2033,12 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
   }
 
   void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(IsDisposed, this);
+
+  internal void ThrowIfReadOnly()
+  {
+    if (IsReadOnly)
+      throw new UnauthorizedAccessException($"The single-file container '{Device.Path}' is open read-only.");
+  }
 
   void ThrowIfUnusable()
   {

@@ -185,6 +185,41 @@ public sealed class SingleFileZoneTreeTests
   }
 
   [Test]
+  public void TreesOpenOnAReadOnlyContainerAndChangeNothing()
+  {
+    var device = new PowerLossContainerDevice();
+    using (var provider = Open(device))
+    {
+      using var tree = Factory(provider).OpenOrCreateTransactional();
+      using var system = Factory(provider, "system", WriteAheadLogMode.Private).OpenOrCreate();
+      Commit(tree, 0, 1000, durable: true);
+      Merge(tree);
+      // These stay in the shared WAL.
+      Commit(tree, 1000, 1500, durable: false);
+      for (var key = 0; key < 30; ++key)
+        system.Upsert(key, key + 1);
+    }
+    var image = device.ReadDurable(0, (int)device.Length);
+    for (var open = 0; open < 2; ++open)
+    {
+      // A copy of the closed container, which the provider owns.
+      var copy = device.SimulateProcessCrash();
+      using (var provider = SingleFileStreamProvider.OpenReadOnly(copy, SingleFileTestOptions.For("whole")))
+      {
+        using var tree = Factory(provider).OpenTransactional();
+        using var system = Factory(provider, "system", WriteAheadLogMode.Private).Open();
+        tree.IsReadOnly = true;
+        system.IsReadOnly = true;
+        Assert.That(MissingKeys(tree, 1500), Is.Empty);
+        Assert.That(Enumerable.Range(0, 30).All(key => system.TryGet(key, out var value) && value == key + 1));
+      }
+      Assert.That(copy.Length, Is.EqualTo(image.Length));
+      Assert.That(copy.ReadDurable(0, image.Length), Is.EqualTo(image));
+      Assert.That((copy.WriteCount, copy.SyncCount, copy.WriteThroughCount, copy.ReserveCount), Is.EqualTo((0, 0, 0, 0)));
+    }
+  }
+
+  [Test]
   public void ATreeOnARealContainerFile()
   {
     var directory = Path.Combine(Path.GetTempPath(), "zt-single-" + Guid.NewGuid().ToString("N"));

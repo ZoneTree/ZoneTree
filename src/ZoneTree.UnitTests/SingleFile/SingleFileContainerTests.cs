@@ -204,6 +204,171 @@ public sealed class SingleFileContainerTests
     }
   }
 
+  static SingleFileStreamProvider OpenReadOnly(PowerLossContainerDevice device)
+      => SingleFileStreamProvider.OpenReadOnly(device, SingleFileTestOptions.Small());
+
+  static (int Writes, int Syncs, int WriteThroughs, int Reserves) Counts(PowerLossContainerDevice device)
+      => (device.WriteCount, device.SyncCount, device.WriteThroughCount, device.ReserveCount);
+
+  [Test]
+  public void AReadOnlyOpenReadsEverythingAndRefusesEveryChange()
+  {
+    var device = new PowerLossContainerDevice();
+    using (var provider = Open(device))
+    {
+      provider.CreateDirectory("data/empty");
+      WriteFile(provider, "data/a", Pattern(100_000, 1));
+      WriteFile(provider, "b", Pattern(10, 2));
+    }
+    // A copy of the closed container, which the provider below owns.
+    device = device.SimulateProcessCrash();
+    var image = device.ReadDurable(0, (int)device.Length);
+    using (var provider = OpenReadOnly(device))
+    {
+      Assert.That(provider.IsReadOnly, Is.True);
+      Assert.That(provider.ReadAllBytes("data/a"), Is.EqualTo(Pattern(100_000, 1)));
+      Assert.That(provider.DirectoryExists("data/empty"), Is.True);
+
+      // A stream of an existing file opens with write access, as a tree opens its logs; what changes nothing works.
+      using (var stream = provider.CreateFileStream("b", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+      {
+        var bytes = new byte[10];
+        Assert.That(stream.Read(bytes, 0, 10), Is.EqualTo(10));
+        Assert.That(bytes, Is.EqualTo(Pattern(10, 2)));
+        stream.Flush();
+        stream.Flush(true);
+        stream.SetLength(10);
+        Assert.Throws<UnauthorizedAccessException>(() => stream.Write(new byte[] { 1 }, 0, 1));
+        Assert.Throws<UnauthorizedAccessException>(() => stream.SetLength(5));
+        Assert.Throws<UnauthorizedAccessException>(() => stream.SetLength(20));
+        Assert.That(((IMappableFileStream)stream).MapPrefix(10), Is.Null);
+      }
+      Assert.Throws<UnauthorizedAccessException>(() =>
+          provider.CreateFileStream("c", FileMode.CreateNew, FileAccess.Write, FileShare.None));
+      Assert.Throws<UnauthorizedAccessException>(() =>
+          provider.CreateFileStream("c", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None));
+      Assert.Throws<UnauthorizedAccessException>(() =>
+          provider.CreateFileStream("c", FileMode.Append, FileAccess.Write, FileShare.None));
+      Assert.Throws<UnauthorizedAccessException>(() =>
+          provider.CreateFileStream("b", FileMode.Create, FileAccess.Write, FileShare.None));
+      Assert.Throws<UnauthorizedAccessException>(() =>
+          provider.CreateFileStream("b", FileMode.Truncate, FileAccess.Write, FileShare.None));
+      Assert.Throws<FileNotFoundException>(() =>
+          provider.CreateFileStream("c", FileMode.Open, FileAccess.Read, FileShare.None));
+      Assert.Throws<UnauthorizedAccessException>(() => provider.DeleteFile("b"));
+      Assert.Throws<UnauthorizedAccessException>(() => provider.MoveFile("b", "c"));
+      Assert.Throws<UnauthorizedAccessException>(() => provider.Replace("b", "data/a", null));
+      Assert.Throws<UnauthorizedAccessException>(() => provider.CreateDirectory("new"));
+      Assert.Throws<UnauthorizedAccessException>(() => provider.DeleteDirectory("data", true));
+      provider.DeleteFile("missing");
+      provider.DeleteDirectory("missing", true);
+      provider.CreateDirectory("data/empty");
+      provider.SyncDirectory("data");
+      Assert.That(provider.ReadAllBytes("b"), Is.EqualTo(Pattern(10, 2)));
+      Assert.That(provider.FileExists("c"), Is.False);
+    }
+    Assert.That(Counts(device), Is.EqualTo((0, 0, 0, 0)));
+    Assert.That(device.Length, Is.EqualTo(image.Length));
+    Assert.That(device.ReadDurable(0, image.Length), Is.EqualTo(image));
+    using var reopened = Open(device.SimulateProcessCrash());
+    Assert.That(reopened.ReadAllBytes("b"), Is.EqualTo(Pattern(10, 2)));
+    reopened.CheckConsistency();
+  }
+
+  [Test]
+  public void AReadOnlyOpenRecoversACrashedSessionInMemoryOnly()
+  {
+    var device = new PowerLossContainerDevice();
+    var provider = Open(device);
+    WriteFile(provider, "synced", Pattern(50_000, 1));
+    WriteFile(provider, "unsynced", Pattern(20_000, 2), sync: false);
+    WriteFile(provider, "gone", Pattern(100, 3));
+    provider.DeleteFile("gone");
+    using (var stream = provider.CreateFileStream("synced", FileMode.Open, FileAccess.Write, FileShare.None))
+    {
+      stream.Seek(0, SeekOrigin.End);
+      stream.Write(Pattern(7000, 4));
+      stream.Flush(true);
+    }
+    var expected = Pattern(50_000, 1).Concat(Pattern(7000, 4)).ToArray();
+    foreach (var crashed in new[] { device.SimulateProcessCrash(), device.SimulatePowerLoss() })
+    {
+      Dictionary<string, byte[]> files;
+      var image = crashed.SimulateProcessCrash();
+      var length = image.Length;
+      var durableLength = image.DurableLength;
+      var durable = image.ReadDurable(0, (int)durableLength);
+      using (var readOnly = OpenReadOnly(image))
+      {
+        Assert.That(readOnly.ReadAllBytes("synced"), Is.EqualTo(expected));
+        files = new[] { "synced", "unsynced", "gone" }.Where(readOnly.FileExists)
+            .ToDictionary(name => name, readOnly.ReadAllBytes);
+      }
+      Assert.That(Counts(image), Is.EqualTo((0, 0, 0, 0)));
+      Assert.That((image.Length, image.DurableLength), Is.EqualTo((length, durableLength)));
+      Assert.That(image.ReadDurable(0, (int)durableLength), Is.EqualTo(durable));
+      // The next writable open does the recovery, and finds the files the read-only open found.
+      using var recovered = Open(crashed);
+      Assert.That(new[] { "synced", "unsynced", "gone" }.Where(recovered.FileExists)
+          .ToDictionary(name => name, recovered.ReadAllBytes), Is.EqualTo(files));
+      Assert.That(Counts(crashed).Syncs, Is.GreaterThan(0));
+      recovered.CheckConsistency();
+    }
+    provider.Dispose();
+  }
+
+  [Test]
+  public void AReadOnlyOpenOfAnIncompleteCreationIsEmptyAndWritesNothing()
+  {
+    var device = new PowerLossContainerDevice();
+    device.Write(0, new byte[100]);
+    device.Sync();
+    var counts = Counts(device);
+    using (var provider = OpenReadOnly(device))
+    {
+      Assert.That(provider.GetFiles(""), Is.Empty);
+      Assert.Throws<UnauthorizedAccessException>(() =>
+          provider.CreateFileStream("a", FileMode.CreateNew, FileAccess.Write, FileShare.None));
+    }
+    Assert.That(Counts(device), Is.EqualTo(counts));
+  }
+
+  [Test]
+  public void ReadOnlyOpensShareTheContainerAndExcludeAWriter()
+  {
+    var directory = Path.Combine(Path.GetTempPath(), "zt-single-" + Guid.NewGuid().ToString("N"));
+    try
+    {
+      var path = Path.Combine(directory, "shared.ztdb");
+      Assert.Throws<FileNotFoundException>(() => SingleFileStreamProvider.OpenReadOnly(path));
+      Assert.That(Directory.Exists(directory), Is.False);
+      using (var provider = SingleFileStreamProvider.Open(path))
+      {
+        WriteFile(provider, "a", new byte[] { 1, 2, 3 });
+        Assert.Throws<IOException>(() => SingleFileStreamProvider.OpenReadOnly(path));
+      }
+      var bytes = File.ReadAllBytes(path);
+      var written = File.GetLastWriteTimeUtc(path);
+      using (var first = SingleFileStreamProvider.OpenReadOnly(path))
+      using (var second = SingleFileStreamProvider.OpenReadOnly(path))
+      {
+        Assert.That(first.ReadAllBytes("a"), Is.EqualTo(new byte[] { 1, 2, 3 }));
+        Assert.That(second.ReadAllBytes("a"), Is.EqualTo(new byte[] { 1, 2, 3 }));
+        Assert.Throws<IOException>(() => SingleFileStreamProvider.Open(path));
+        Assert.Throws<UnauthorizedAccessException>(() => first.DeleteFile("a"));
+      }
+      Assert.That(File.ReadAllBytes(path), Is.EqualTo(bytes));
+      Assert.That(File.GetLastWriteTimeUtc(path), Is.EqualTo(written));
+      using var writable = SingleFileStreamProvider.Open(path);
+      Assert.That(writable.ReadAllBytes("a"), Is.EqualTo(new byte[] { 1, 2, 3 }));
+    }
+    finally
+    {
+      if (Directory.Exists(directory))
+        Directory.Delete(directory, true);
+    }
+  }
+
   [Test]
   public void OpeningAMissingContainerWithoutCreateFails()
   {

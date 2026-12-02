@@ -50,6 +50,8 @@ internal sealed unsafe class LocalContainerDevice : IContainerDevice
 
   const int ReadWriteCloseOnExec = 2 | 0x80000; // O_RDWR | O_CLOEXEC
 
+  const int ReadOnlyCloseOnExec = 0x80000; // O_RDONLY | O_CLOEXEC
+
   // On Linux, the descriptors that reads and writes use: the handle's own and more of the same file, or empty.
   readonly int[] Descriptors = Array.Empty<int>();
 
@@ -61,23 +63,23 @@ internal sealed unsafe class LocalContainerDevice : IContainerDevice
 
   public string Path { get; }
 
-  LocalContainerDevice(string path, SafeFileHandle handle)
+  LocalContainerDevice(string path, SafeFileHandle handle, bool readOnly)
   {
     Path = path;
     Handle = handle;
-    Stream = new FileStream(handle, FileAccess.ReadWrite, bufferSize: 0);
-    CanWriteThrough = OperatingSystem.IsLinux();
+    Stream = new FileStream(handle, readOnly ? FileAccess.Read : FileAccess.ReadWrite, bufferSize: 0);
+    CanWriteThrough = OperatingSystem.IsLinux() && !readOnly;
     CanDataSync = OperatingSystem.IsLinux();
-    CanAllocate = OperatingSystem.IsLinux();
+    CanAllocate = OperatingSystem.IsLinux() && !readOnly;
     if (OperatingSystem.IsLinux())
-      Descriptors = OpenDescriptors((int)handle.DangerousGetHandle());
+      Descriptors = OpenDescriptors((int)handle.DangerousGetHandle(), readOnly ? ReadOnlyCloseOnExec : ReadWriteCloseOnExec);
   }
 
   /// <summary>
   /// Opens the file again through the descriptor's /proc entry: new open files of the same inode, without the
   /// lock, which stays with the handle. Falls back to the handle's descriptor alone.
   /// </summary>
-  static int[] OpenDescriptors(int descriptor)
+  static int[] OpenDescriptors(int descriptor, int flags)
   {
     var count = Math.Clamp(Environment.ProcessorCount, 1, 16);
     var descriptors = new List<int> { descriptor };
@@ -86,7 +88,7 @@ internal sealed unsafe class LocalContainerDevice : IContainerDevice
       var procPath = "/proc/self/fd/" + descriptor.ToString(System.Globalization.CultureInfo.InvariantCulture);
       while (descriptors.Count < count)
       {
-        var opened = OpenFile(procPath, ReadWriteCloseOnExec);
+        var opened = OpenFile(procPath, flags);
         if (opened < 0)
           break;
         descriptors.Add(opened);
@@ -126,7 +128,26 @@ internal sealed unsafe class LocalContainerDevice : IContainerDevice
         FileOptions.None);
     try
     {
-      return new LocalContainerDevice(path, handle);
+      return new LocalContainerDevice(path, handle, readOnly: false);
+    }
+    catch
+    {
+      handle.Dispose();
+      throw;
+    }
+  }
+
+  /// <summary>
+  /// Opens an existing file for reading, with a shared lock: <c>flock</c>'s shared lock on Linux and macOS, and a
+  /// share mode that admits only other readers on Windows.
+  /// </summary>
+  /// <exception cref="IOException">Another process holds the file open for writing.</exception>
+  public static LocalContainerDevice OpenReadOnly(string path)
+  {
+    var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.None);
+    try
+    {
+      return new LocalContainerDevice(path, handle, readOnly: true);
     }
     catch
     {

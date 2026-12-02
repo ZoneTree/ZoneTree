@@ -235,6 +235,8 @@ internal sealed class SingleFileStream : Stream, IFileStream, IMappableFileStrea
     ThrowIfCannotWrite();
     if (source.IsEmpty)
       return;
+    // Refused here, not when a buffer flushes.
+    Provider.ThrowIfReadOnly();
     ReadLength = 0;
     if (AppendMode)
       position = Length;

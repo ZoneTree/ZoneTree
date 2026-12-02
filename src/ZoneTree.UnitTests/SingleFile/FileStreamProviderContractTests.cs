@@ -6,11 +6,13 @@ namespace ZoneTree.UnitTests.SingleFile;
 
 /// <summary>
 /// The behavior ZoneTree needs from a file stream provider, checked on the in-memory provider for reference, on a
-/// single-file container in memory, and on a single-file container in a real file.
+/// single-file container in memory, on a single-file container in a real file, and on a copy-on-write view of a
+/// read-only container.
 /// </summary>
 [TestFixture("memory")]
 [TestFixture("container")]
 [TestFixture("container-file")]
+[TestFixture("copy-on-write")]
 public sealed class FileStreamProviderContractTests
 {
   readonly string Kind;
@@ -31,6 +33,8 @@ public sealed class FileStreamProviderContractTests
     {
       "memory" => new InMemoryFileStreamProvider(),
       "container" => SingleFileStreamProvider.Open(new PowerLossContainerDevice(), SingleFileTestOptions.Small()),
+      "copy-on-write" => new CopyOnWriteFileStreamProvider(
+          SingleFileStreamProvider.OpenReadOnly(new PowerLossContainerDevice(), SingleFileTestOptions.Small())),
       _ => OpenFile(),
     };
   }
