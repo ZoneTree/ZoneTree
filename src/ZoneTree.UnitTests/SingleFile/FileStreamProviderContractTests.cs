@@ -457,8 +457,8 @@ internal static class SingleFileTestOptions
   };
 
   /// <summary>
-  /// The sync paths: "whole" syncs the whole container for every file sync, "range" writes each file's unsynced
-  /// range and journal group durably by themselves, and "plain" is a device without durable writes of a range.
+  /// The sync paths: "whole" syncs the whole container for every file sync, "range" syncs each file's unsynced
+  /// range and writes its journal group durably by themselves, and "plain" is a device that can do neither.
   /// </summary>
   public static SingleFileOptions For(string mode)
   {
@@ -467,5 +467,6 @@ internal static class SingleFileTestOptions
     return options;
   }
 
-  public static PowerLossContainerDevice Device(string mode) => new() { SupportsWriteThrough = mode != "plain" };
+  public static PowerLossContainerDevice Device(string mode)
+      => new() { SupportsWriteThrough = mode != "plain", SupportsRangeSync = mode != "plain" };
 }

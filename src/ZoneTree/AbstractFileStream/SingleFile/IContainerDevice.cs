@@ -38,6 +38,15 @@ internal interface IContainerDevice : IDisposable
   /// <summary>Makes every completed write durable, and the file length.</summary>
   void Sync();
 
+  /// <summary>Whether <see cref="SyncRange"/> syncs the range alone, rather than the whole device.</summary>
+  bool SupportsRangeSync { get; }
+
+  /// <summary>
+  /// Makes the written bytes of a range durable, with what reading them back needs, without writing them again.
+  /// Falls back to <see cref="Sync"/> where the system cannot limit a sync to a range.
+  /// </summary>
+  void SyncRange(long offset, long length);
+
   /// <summary>Truncates or extends the file. Bytes added by an extension read as zeros.</summary>
   void SetLength(long length);
 

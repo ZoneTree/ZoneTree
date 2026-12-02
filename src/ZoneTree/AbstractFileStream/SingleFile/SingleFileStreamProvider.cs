@@ -1159,9 +1159,9 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
   {
     if (inode.IsDirty)
     {
-      if (Device.SupportsWriteThrough && inode.DirtyEnd - inode.DirtyStart <= Options.RangeSyncLimit)
+      if (Device.SupportsRangeSync && inode.DirtyEnd - inode.DirtyStart <= Options.RangeSyncLimit)
       {
-        RewriteDurably(inode, inode.DirtyStart, Math.Min(inode.DirtyEnd, inode.Length));
+        SyncRangeOf(inode, inode.DirtyStart, Math.Min(inode.DirtyEnd, inode.Length));
         Interlocked.Add(ref UnsyncedBytes, -(inode.DirtyEnd - inode.DirtyStart));
       }
       else
@@ -1199,14 +1199,14 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
   }
 
   /// <summary>
-  /// Writes the file's bytes in the range again, durably and by themselves. The caller holds the file's lock, so
-  /// no write of the file changes them in between.
+  /// Makes the file's bytes in the range durable by themselves: a range sync of each extent piece, which writes
+  /// nothing again, so stores through a mapping of the file may go on meanwhile. The caller holds the file's lock,
+  /// so its extents stay.
   /// </summary>
-  void RewriteDurably(ContainerInode inode, long start, long end)
+  void SyncRangeOf(ContainerInode inode, long start, long end)
   {
     if (end <= start)
       return;
-    var buffer = ArrayPool<byte>.Shared.Rent((int)Math.Min(1 << 20, end - start));
     try
     {
       var map = inode.Map;
@@ -1215,24 +1215,16 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
       {
         var extent = map[index];
         var within = start - map.StartOf(index);
-        var count = (int)Math.Min(Math.Min(buffer.Length, end - start), extent.Length - within);
-        if (count == extent.Length - within)
-          ++index;
-        var span = buffer.AsSpan(0, count);
-        var read = Device.Read(extent.Offset + within, span);
-        span[read..].Clear();
-        Device.WriteThrough(extent.Offset + within, span);
+        var count = Math.Min(end - start, extent.Length - within);
+        Device.SyncRange(extent.Offset + within, count);
         start += count;
+        ++index;
       }
     }
     catch (Exception e)
     {
       Fail(e);
       throw;
-    }
-    finally
-    {
-      ArrayPool<byte>.Shared.Return(buffer);
     }
   }
 
@@ -1346,13 +1338,19 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
       }
       var dirty = end > start ? end - start : 0;
       var needJournal = linked && sequence > Volatile.Read(ref DurableSequence);
-      // Stores through a mapping bypass the dirty range; a sync of the whole container covers them without
-      // rewriting bytes that the mapping may change meanwhile.
+      // Stores through a mapping bypass the dirty range, so a file with a mapping syncs all of its bytes: a range
+      // sync writes back only what is dirty in the range.
       var mapped = Volatile.Read(ref inode.MapCount) > 0;
       if (dirty == 0 && !needJournal && !mapped)
         return;
+      if (mapped)
+      {
+        start = 0;
+        end = length;
+      }
       var others = Volatile.Read(ref UnsyncedBytes) - dirty;
-      if (mapped || !Device.SupportsWriteThrough || dirty > Options.RangeSyncLimit || others <= Options.WholeSyncThreshold)
+      if (!Device.SupportsWriteThrough || !Device.SupportsRangeSync || !mapped && dirty > Options.RangeSyncLimit ||
+          others <= Options.WholeSyncThreshold)
       {
         SyncAll();
       }
@@ -1360,15 +1358,15 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
       {
         // The two durable writes need no order, since recovery checks a claim against its bytes. Behind other
         // files' writes each waits for the device to flush them, so the journal worker writes the journal meanwhile.
-        var overlap = needJournal && dirty > 0;
+        var overlap = needJournal && end > start;
         if (overlap)
           RequestJournalSync(sequence);
-        if (dirty > 0)
+        if (end > start)
         {
           inode.Rw.EnterReadLock();
           try
           {
-            RewriteDurably(inode, start, Math.Min(end, inode.Length));
+            SyncRangeOf(inode, start, Math.Min(end, inode.Length));
           }
           finally
           {

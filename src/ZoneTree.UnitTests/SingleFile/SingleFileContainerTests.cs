@@ -164,6 +164,64 @@ public sealed class SingleFileContainerTests
   }
 
   [Test]
+  public void ARangeSyncOfARealFileSyncsTheRangeAlone()
+  {
+    var directory = Path.Combine(Path.GetTempPath(), "zt-single-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(directory);
+    try
+    {
+      using var device = LocalContainerDevice.Open(Path.Combine(directory, "device.ztdb"), true);
+      device.Write(0, Pattern(3 * 4096 + 100, 1));
+      device.SyncRange(4096 + 10, 5000);
+      if (OperatingSystem.IsLinux())
+        Assert.That(device.RangeSyncCount, Is.EqualTo(1));
+      var bytes = new byte[3 * 4096 + 100];
+      Assert.That(device.Read(0, bytes), Is.EqualTo(bytes.Length));
+      Assert.That(bytes, Is.EqualTo(Pattern(3 * 4096 + 100, 1)));
+    }
+    finally
+    {
+      Directory.Delete(directory, true);
+    }
+  }
+
+  [Test]
+  public void RangeSyncsOfARealContainerCoverWrittenAndMappedBytes()
+  {
+    var directory = Path.Combine(Path.GetTempPath(), "zt-single-" + Guid.NewGuid().ToString("N"));
+    try
+    {
+      var path = Path.Combine(directory, "range.ztdb");
+      // Every file sync takes the range path.
+      var options = SingleFileTestOptions.For("range");
+      var mapped = Pattern(8192, 2);
+      using (var provider = SingleFileStreamProvider.Open(path, options))
+      {
+        WriteFile(provider, "written", Pattern(100_000, 1));
+        using var stream = provider.CreateFileStream("tail", FileMode.Create, FileAccess.ReadWrite, FileShare.None, 0);
+        stream.Write(new byte[8192]);
+        stream.Flush(true);
+        var mapping = ((IMappableFileStream)stream).MapPrefix(8192);
+        Assert.That(mapping, Is.Not.Null);
+        mapping.View.WriteArray(0, mapped, 0, mapped.Length);
+        // Stores through the mapping are not in the file's dirty range; the sync covers them.
+        stream.Flush(true);
+        mapping.View.Dispose();
+        mapping.File.Dispose();
+        mapping.Released();
+        provider.CheckConsistency();
+      }
+      using var reopened = SingleFileStreamProvider.Open(path, options);
+      Assert.That(reopened.ReadAllBytes("written"), Is.EqualTo(Pattern(100_000, 1)));
+      Assert.That(reopened.ReadAllBytes("tail"), Is.EqualTo(mapped));
+    }
+    finally
+    {
+      Directory.Delete(directory, true);
+    }
+  }
+
+  [Test]
   public void AMappedPrefixMovesToOneExtentAndWritesThrough()
   {
     var directory = Path.Combine(Path.GetTempPath(), "zt-single-" + Guid.NewGuid().ToString("N"));

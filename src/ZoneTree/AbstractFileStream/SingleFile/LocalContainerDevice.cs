@@ -17,7 +17,8 @@ namespace ZoneTree.AbstractFileStream.SingleFile;
 /// On Linux, <see cref="Sync"/> is <c>fdatasync</c>, which skips the inode's time stamps, and
 /// <see cref="WriteThrough"/> is <c>pwritev2</c> with <c>RWF_DSYNC</c>: the kernel writes back and waits for that
 /// range only, so a small durable write does not wait for megabytes that other files of the container have in the
-/// page cache. Elsewhere, a durable write is a write and a sync through <see cref="FileStream.Flush(bool)"/>.
+/// page cache, and <see cref="SyncRange"/> asks the same for bytes written before. Elsewhere, a durable write is a
+/// write and a sync through <see cref="FileStream.Flush(bool)"/>.
 /// </para>
 /// <para>
 /// On Linux, reads and writes call <c>pread</c> and <c>pwrite</c> on descriptors of their own: one per thread, from a
@@ -48,6 +49,16 @@ internal sealed unsafe class LocalContainerDevice : IContainerDevice
 
   volatile bool CanAllocate;
 
+  volatile bool CanSyncRange;
+
+  static readonly long PageSize = Environment.SystemPageSize;
+
+  const int ProtectRead = 1; // PROT_READ
+
+  const int MapShared = 1; // MAP_SHARED
+
+  const int MemorySync = 4; // MS_SYNC
+
   const int ReadWriteCloseOnExec = 2 | 0x80000; // O_RDWR | O_CLOEXEC
 
   const int ReadOnlyCloseOnExec = 0x80000; // O_RDONLY | O_CLOEXEC
@@ -71,6 +82,7 @@ internal sealed unsafe class LocalContainerDevice : IContainerDevice
     CanWriteThrough = OperatingSystem.IsLinux() && !readOnly;
     CanDataSync = OperatingSystem.IsLinux();
     CanAllocate = OperatingSystem.IsLinux() && !readOnly;
+    CanSyncRange = OperatingSystem.IsLinux();
     if (OperatingSystem.IsLinux())
       Descriptors = OpenDescriptors((int)handle.DangerousGetHandle(), readOnly ? ReadOnlyCloseOnExec : ReadWriteCloseOnExec);
   }
@@ -291,6 +303,57 @@ internal sealed unsafe class LocalContainerDevice : IContainerDevice
     Stream.Flush(true);
   }
 
+  public bool SupportsRangeSync => CanSyncRange;
+
+  int rangeSyncCount;
+
+  /// <summary>The range syncs that synced the range alone.</summary>
+  internal int RangeSyncCount => Volatile.Read(ref rangeSyncCount);
+
+  /// <summary>
+  /// On Linux, <c>msync</c> with <c>MS_SYNC</c> over a mapping of the range made for the call: the kernel answers
+  /// it with <c>vfs_fsync_range</c> over that range, which writes back and waits for the range's dirty pages,
+  /// commits what reading them needs, and flushes the device's cache, as <c>fdatasync</c> does for a whole file. A
+  /// mapping is the only way to ask for that without writing the bytes, which the call never touches; it works the
+  /// same for bytes stored through another mapping of the file. Elsewhere, and if the mapping fails, a whole sync.
+  /// </summary>
+  public void SyncRange(long offset, long length)
+  {
+    if (length <= 0)
+      return;
+    if (CanSyncRange)
+    {
+      var start = offset / PageSize * PageSize;
+      var size = (nuint)(offset + length - start);
+      try
+      {
+        var address = MapMemory(IntPtr.Zero, size, ProtectRead, MapShared, (int)Handle.DangerousGetHandle(), start);
+        if (address != new IntPtr(-1))
+        {
+          try
+          {
+            if (SyncMemory(address, size, MemorySync) == 0)
+            {
+              Interlocked.Increment(ref rangeSyncCount);
+              return;
+            }
+            throw new IOException($"Could not sync '{Path}'.", new Win32Exception(Marshal.GetLastPInvokeError()));
+          }
+          finally
+          {
+            _ = UnmapMemory(address, size);
+          }
+        }
+        // Out of address space, or a file system that cannot map: this sync covers the whole file.
+      }
+      catch (Exception e) when (e is EntryPointNotFoundException or DllNotFoundException)
+      {
+        CanSyncRange = false;
+      }
+    }
+    Sync();
+  }
+
   public void SetLength(long length)
   {
     Stream.SetLength(length);
@@ -382,6 +445,18 @@ internal sealed unsafe class LocalContainerDevice : IContainerDevice
   [DllImport("libc", EntryPoint = "fallocate64", SetLastError = true)]
   [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
   static extern int FAllocate(SafeFileHandle handle, int mode, long offset, long length);
+
+  [DllImport("libc", EntryPoint = "mmap64", SetLastError = true)]
+  [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+  static extern IntPtr MapMemory(IntPtr address, nuint length, int protection, int flags, int descriptor, long offset);
+
+  [DllImport("libc", EntryPoint = "msync", SetLastError = true)]
+  [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+  static extern int SyncMemory(IntPtr address, nuint length, int flags);
+
+  [DllImport("libc", EntryPoint = "munmap", SetLastError = true)]
+  [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+  static extern int UnmapMemory(IntPtr address, nuint length);
 
   [DllImport("libc", EntryPoint = "pwritev64v2", SetLastError = true)]
   [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]

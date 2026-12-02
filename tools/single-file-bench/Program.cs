@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.IO.MemoryMappedFiles;
+using System.Reflection;
 using ZoneTree.AbstractFileStream;
 using ZoneTree.AbstractFileStream.SingleFile;
 
@@ -34,6 +36,8 @@ var scenarios = new (string Name, Func<IFileStreamProvider, (string Metric, doub
   ("writers", provider => [("writers MB/s, 8 threads", ConcurrentWriters(provider, 8, 128L << 20))]),
   ("churn", provider => [("churn ops/s", Churn(provider, 1000))]),
   ("wal-under-load", provider => WalUnderLoad(provider, 2L << 30)),
+  ("mapped-wal", provider => MappedWal(provider, 2000)),
+  ("mapped-wal-under-load", provider => MappedWalUnderLoad(provider, 2L << 30)),
 };
 
 var results = new Dictionary<(string Metric, string Kind), List<double>>();
@@ -121,6 +125,92 @@ IFileStream Create(IFileStreamProvider provider, string name, int bufferSize = 4
   var rate = commits / sw.Elapsed.TotalSeconds;
   times.Sort();
   return [("wal commits/s", rate), ("wal p50 us", times[times.Count / 2]), ("wal p99 us", times[(int)(times.Count * 0.99)])];
+}
+
+// ZoneTree's WAL tail under synchronous=FULL: a record stored into a mapping of the tail file, then the mapping's
+// flush and Flush(true), as CompressedFileStream does. The mapping API is internal to ZoneTree.
+static (MemoryMappedViewAccessor View, Action Release) MapTail(IFileStream stream, int length)
+{
+  const BindingFlags All = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+  var mappable = typeof(IFileStream).Assembly.GetType("ZoneTree.AbstractFileStream.IMappableFileStream", true)!;
+  var mapping = mappable.GetMethod("MapPrefix")!.Invoke(stream, [length])
+      ?? throw new InvalidOperationException("The stream did not map its prefix.");
+  var type = mapping.GetType();
+  var view = (MemoryMappedViewAccessor)type.GetProperty("View", All)!.GetValue(mapping)!;
+  var file = (MemoryMappedFile)type.GetProperty("File", All)!.GetValue(mapping)!;
+  var released = type.GetMethod("Released", All)!;
+  return (view, () =>
+  {
+    view.Dispose();
+    file.Dispose();
+    released.Invoke(mapping, null);
+  });
+}
+
+const int TailSize = 64 << 10;
+
+(string, double)[] MappedCommits(IFileStreamProvider provider, Func<bool> more, string prefix)
+{
+  var record = new byte[1024];
+  var times = new List<double>();
+  using var stream = Create(provider, "wal", 0);
+  stream.Write(new byte[TailSize]);
+  stream.Flush(true);
+  var (view, release) = MapTail(stream, TailSize);
+  try
+  {
+    var position = 0;
+    var sw = Stopwatch.StartNew();
+    while (more())
+    {
+      var start = Stopwatch.GetTimestamp();
+      record[0] = (byte)times.Count;
+      view.WriteArray(position, record, 0, record.Length);
+      position = (position + record.Length) % TailSize;
+      view.Flush();
+      stream.Flush(true);
+      times.Add(Stopwatch.GetElapsedTime(start).TotalMicroseconds);
+    }
+    var rate = times.Count / sw.Elapsed.TotalSeconds;
+    times.Sort();
+    return [
+      (prefix + " commits/s", rate),
+      (prefix + " p50 us", times.Count == 0 ? 0 : times[times.Count / 2]),
+      (prefix + " p99 us", times.Count == 0 ? 0 : times[(int)(times.Count * 0.99)]),
+    ];
+  }
+  finally
+  {
+    release();
+  }
+}
+
+(string, double)[] MappedWal(IFileStreamProvider provider, int commits)
+{
+  var count = 0;
+  return MappedCommits(provider, () => count++ < commits, "mapped wal");
+}
+
+(string, double)[] MappedWalUnderLoad(IFileStreamProvider provider, long mergeSize)
+{
+  var done = 0;
+  var mergeTime = Stopwatch.StartNew();
+  var merge = Task.Run(() =>
+  {
+    var chunk = new byte[1 << 20];
+    new Random(3).NextBytes(chunk);
+    using var stream = Create(provider, "merge");
+    for (long written = 0; written < mergeSize; written += chunk.Length)
+    {
+      stream.Write(chunk);
+      stream.Flush(false);
+    }
+    stream.Flush(true);
+    Volatile.Write(ref done, 1);
+  });
+  var result = MappedCommits(provider, () => Volatile.Read(ref done) == 0, "loaded mapped wal");
+  merge.Wait();
+  return [.. result, ("loaded mapped merge MB/s", mergeSize / 1e6 / mergeTime.Elapsed.TotalSeconds)];
 }
 
 // A disk segment: large appends through a 4 KiB stream buffer, flushed to the OS per 4 MiB block, synced at the end.

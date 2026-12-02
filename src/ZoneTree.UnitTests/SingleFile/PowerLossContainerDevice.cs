@@ -43,6 +43,10 @@ internal sealed class PowerLossContainerDevice : IContainerDevice
 
   public int WriteThroughCount { get; private set; }
 
+  public bool SupportsRangeSync { get; set; } = true;
+
+  public int RangeSyncCount { get; private set; }
+
   public int WriteCount { get; private set; }
 
   /// <summary>Runs before a sync or a durable write changes the durable content.</summary>
@@ -188,6 +192,31 @@ internal sealed class PowerLossContainerDevice : IContainerDevice
       }
       durableLength = liveLength;
       ++SyncCount;
+    }
+    AfterDurableChange?.Invoke(this);
+  }
+
+  public void SyncRange(long offset, long length)
+  {
+    if (!SupportsRangeSync)
+    {
+      Sync();
+      return;
+    }
+    lock (SyncRoot)
+      ThrowIfDisposed();
+    BeforeDurableChange?.Invoke(this);
+    lock (SyncRoot)
+    {
+      if (FailSync?.Invoke() == true)
+        throw new IOException("Simulated range sync failure.");
+      // The sectors of the range and the length up to its end, no more: a real range sync may make more durable.
+      var end = Math.Min(offset + length, liveLength);
+      for (var sector = offset / SectorSize; sector * SectorSize < end; ++sector)
+        PersistSector(sector);
+      if (end > durableLength)
+        durableLength = end;
+      ++RangeSyncCount;
     }
     AfterDurableChange?.Invoke(this);
   }
