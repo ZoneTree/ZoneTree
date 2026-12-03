@@ -102,6 +102,20 @@ public sealed class JournalReplayTests
   }
 
   [Test]
+  public void AValidRecordOfTheEpochAfterTheReplayIsATornSuffix()
+  {
+    var region = Journal();
+    // Record 6 is torn, and records 7, 8 and 9 outlived it.
+    region[RecordOffset(region, 4096, 2) + 30] ^= 1;
+    Assert.That(new JournalState().Replay(region, Epoch, 1, "test").HasTornSuffix, Is.True);
+    Assert.That(new JournalState().Replay(Journal(), Epoch, 1, "test").HasTornSuffix, Is.False);
+    // Records of an older epoch are what a checkpoint left behind.
+    var older = Journal();
+    Put(older, 12288, 10, GroupStart(3, 9), epoch: Epoch - 1);
+    Assert.That(new JournalState().Replay(older, Epoch, 1, "test").HasTornSuffix, Is.False);
+  }
+
+  [Test]
   public void RecordsOfAnotherEpochAreIgnored()
   {
     var region = Journal();

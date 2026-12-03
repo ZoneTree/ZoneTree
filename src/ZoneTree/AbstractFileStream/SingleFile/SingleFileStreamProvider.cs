@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Buffers.Binary;
 using System.IO.Hashing;
 using System.Security.Cryptography;
 using System.Text;
@@ -206,11 +207,11 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
 
   static SingleFileStreamProvider Open(IContainerDevice device, SingleFileOptions options, bool readOnly, Action afterCreate)
   {
-    options = options?.Clone() ?? new SingleFileOptions();
-    options.Validate();
-    var provider = new SingleFileStreamProvider(device, options, readOnly);
     try
     {
+      options = options?.Clone() ?? new SingleFileOptions();
+      options.Validate();
+      var provider = new SingleFileStreamProvider(device, options, readOnly);
       provider.Load(afterCreate);
       return provider;
     }
@@ -235,10 +236,15 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
         : null;
     if (first == null && second == null)
     {
-      // Creation writes slot 0 and then slot 1, each durably, and a checkpoint rewrites one slot at a time. So a
-      // container whose slot 1 never got content was never completely created, and anything else is damage.
-      if (!ContainerFormat.IsZero(slots.AsSpan((int)ContainerFormat.HeaderSlotSize)))
-        throw ContainerFormat.Corrupt(Device.Path, "neither header slot is valid.");
+      // Creation writes the journal, slot 0 and then slot 1, each durably, and a checkpoint rewrites one slot at a
+      // time. So a container whose slot 1 never got content was never completely created: its slot 0 is zeros or
+      // the start of a header. Anything else is damage, or a file that is not a container, which must not be
+      // overwritten.
+      var slot0 = slots.AsSpan(0, (int)ContainerFormat.HeaderSlotSize);
+      if (!ContainerFormat.IsZero(slots.AsSpan((int)ContainerFormat.HeaderSlotSize)) ||
+          !ContainerFormat.IsZero(slot0) &&
+          BinaryPrimitives.ReadUInt64LittleEndian(slot0) != ContainerFormat.HeaderMagic)
+        throw ContainerFormat.Corrupt(Device.Path, "neither header slot is valid, or it is not a container.");
       // Read-only, the container is the empty one that a writable open would create.
       Initialize();
       if (!IsReadOnly)
@@ -311,7 +317,9 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
 
     LastSequence = replay.LastSequence;
     DurableSequence = LastSequence;
-    var recover = hasClaims || (!replay.EndsWithClose && replay.RecordCount > 0);
+    // A torn suffix recovers too: the checkpoint starts a new epoch, so the session never appends the next sequence
+    // numbers over the torn records, which a later replay could then take.
+    var recover = hasClaims || (!replay.EndsWithClose && replay.RecordCount > 0) || replay.HasTornSuffix;
     if (IsReadOnly)
     {
       // The verified lengths hold while nobody writes, and the shared lock keeps writers out; the next writable
@@ -2135,9 +2143,9 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
   /// open lose their unflushed buffers.
   /// </summary>
   /// <remarks>
-  /// A session that changed no metadata writes nothing. Otherwise the close syncs the container once and writes
-  /// a close record behind trusted lengths for every file, so the next open replays the journal without reading
-  /// any file data.
+  /// A session that changed nothing writes nothing, and one that changed only bytes of files syncs them. Otherwise
+  /// the close syncs the container once and writes a close record behind trusted lengths for every file, so the
+  /// next open replays the journal without reading any file data.
   /// </remarks>
   public void Dispose()
   {
@@ -2146,38 +2154,13 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
     StopWorker();
     try
     {
-      if (Failure == null && Volatile.Read(ref LastSequence) > SessionStartSequence)
+      if (Failure == null)
       {
-        SyncAll();
-        lock (SyncGate)
-        {
-          lock (MetaLock)
-          {
-            // Every byte is durable now, so every length becomes a trusted base, which ends every claim.
-            BeginOperations();
-            foreach (var inode in Names.Values)
-            {
-              if (inode.RecordedExtents < inode.Map.Count)
-                OpExtents(inode);
-              if (inode.Length > inode.PendingBase || inode.JournalLength != inode.Length ||
-                  inode.ProtectEnd > inode.ProtectStart)
-                OpLength(JournalOp.Length, inode.Id, inode.Length);
-              inode.RecordedExtents = inode.Map.Count;
-              if (Operations.Length > ContainerFormat.MaximumRecordSize / 2)
-              {
-                AppendOperations();
-                BeginOperations();
-              }
-            }
-            if (Operations.Length > 0)
-              AppendOperations();
-            BeginOperations();
-            Operations.U8((byte)JournalOp.Close);
-            AppendOperations();
-            SealGroup();
-          }
-          WriteGroupsDurably();
-        }
+        var changesMetadata = Volatile.Read(ref LastSequence) > SessionStartSequence;
+        if (changesMetadata || Volatile.Read(ref UnsyncedBytes) > 0)
+          SyncAll();
+        if (changesMetadata)
+          RecordCleanClose();
       }
     }
     finally
@@ -2185,6 +2168,64 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
       IsDisposed = true;
       Device.Dispose();
     }
+  }
+
+  /// <summary>
+  /// Writes trusted lengths for every file and the close record, durably. Every byte is durable, so every length
+  /// becomes a trusted base, which ends every claim.
+  /// </summary>
+  /// <remarks>
+  /// The records of many files can outgrow the journal, so a record takes at most a quarter of it, and a checkpoint
+  /// makes room for one that does not fit.
+  /// </remarks>
+  void RecordCleanClose()
+  {
+    lock (SyncGate)
+    {
+      lock (MetaLock)
+      {
+        var limit = (int)Math.Min(ContainerFormat.MaximumRecordSize / 2, Header.JournalCapacity / 4);
+        BeginOperations();
+        foreach (var inode in Names.Values)
+        {
+          if (inode.RecordedExtents < inode.Map.Count)
+            OpExtents(inode);
+          if (inode.Length > inode.PendingBase || inode.JournalLength != inode.Length ||
+              inode.ProtectEnd > inode.ProtectStart)
+            OpLength(JournalOp.Length, inode.Id, inode.Length);
+          inode.RecordedExtents = inode.Map.Count;
+          if (Operations.Length > limit)
+          {
+            AppendCloseOperations();
+            BeginOperations();
+          }
+        }
+        if (Operations.Length > 0)
+          AppendCloseOperations();
+        BeginOperations();
+        Operations.U8((byte)JournalOp.Close);
+        AppendCloseOperations();
+        SealGroup();
+      }
+      WriteGroupsDurably();
+    }
+  }
+
+  /// <summary>
+  /// Appends the operations of the close as a record, after a checkpoint if the journal has no room for it. The
+  /// checkpoint's snapshot holds the records so far, as when a sync wants one. The caller holds the metadata lock
+  /// and the sync gate.
+  /// </summary>
+  void AppendCloseOperations()
+  {
+    var total = ContainerFormat.RecordHeaderSize + (GroupOpen ? 0 : GroupStartSize) + Operations.Length +
+        ContainerFormat.RecordTrailerSize;
+    if (GroupOffset + (GroupOpen ? Group.Length : 0) + total > Header.JournalCapacity)
+    {
+      SealGroup();
+      WriteCheckpoint();
+    }
+    AppendOperations();
   }
 
   /// <summary>The number of checkpoints this provider wrote.</summary>

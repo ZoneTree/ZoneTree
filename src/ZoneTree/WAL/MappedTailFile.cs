@@ -42,8 +42,10 @@ internal sealed unsafe class MappedTailFile : MemoryManager<byte>
     View = mapping.View;
     byte* pointer = null;
     View.SafeMemoryMappedViewHandle.AcquirePointer(ref pointer);
-    FileStart = pointer;
-    Data = pointer + HeaderSize;
+    // The view starts at the mapping granularity below the requested offset, such as 64 KiB on Windows, and the
+    // pointer at the view: a tail file in a container can start at any block.
+    FileStart = pointer + View.PointerOffset;
+    Data = FileStart + HeaderSize;
   }
 
   /// <summary>

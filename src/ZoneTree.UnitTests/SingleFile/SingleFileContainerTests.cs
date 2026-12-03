@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using ZoneTree.AbstractFileStream;
 using ZoneTree.AbstractFileStream.SingleFile;
 using ZoneTree.Exceptions;
@@ -722,6 +723,147 @@ public sealed class SingleFileContainerTests
       Assert.That(device.RefusedResizes, Is.Zero);
       Assert.That(provider.ContainerLength, Is.LessThan(grown / 4));
       provider.CheckConsistency();
+    }
+    finally
+    {
+      Directory.Delete(directory, true);
+    }
+  }
+
+  /// <summary>
+  /// A file that is not a container is refused, not overwritten, though a short one reads as zeros where slot 1
+  /// would be, like a container whose creation stopped.
+  /// </summary>
+  [Test]
+  public void AFileThatIsNotAContainerIsNotOverwritten()
+  {
+    var device = new PowerLossContainerDevice();
+    var text = "not a container"u8.ToArray();
+    device.Write(0, text);
+    device.Sync();
+    Assert.Throws<SingleFileCorruptionException>(() => Open(device));
+    Assert.That(device.ReadDurable(0, text.Length), Is.EqualTo(text));
+  }
+
+  /// <summary>
+  /// A container whose creation stopped while it wrote slot 0 has the start of a header there, and opens empty.
+  /// </summary>
+  [Test]
+  public void AContainerWhoseCreationStoppedInItsFirstHeaderOpensEmpty()
+  {
+    var device = new PowerLossContainerDevice();
+    var header = new byte[64];
+    BinaryPrimitives.WriteUInt64LittleEndian(header, ContainerFormat.HeaderMagic);
+    header[40] = 1;
+    device.Write(0, header);
+    device.Sync();
+    using (var provider = Open(device))
+    {
+      Assert.That(provider.GetFiles(""), Is.Empty);
+      WriteFile(provider, "a", Pattern(10, 1));
+    }
+    using var reopened = Open(device.SimulatePowerLoss());
+    Assert.That(reopened.ReadAllBytes("a"), Is.EqualTo(Pattern(10, 1)));
+  }
+
+  /// <summary>
+  /// A crash can tear the first record of a group and keep a later one, which has the sequence number that follows
+  /// the replayed records. The next open starts a new epoch, so a record that takes the torn one's place, with the
+  /// same length, does not make the later one replay as its successor.
+  /// </summary>
+  [Test]
+  public void ARecordThatOutlivedATornOneNeverReplays()
+  {
+    var options = SingleFileTestOptions.Small();
+    // Freed extents keep their bytes, as a power loss before the deletion was durable leaves them.
+    options.PunchThreshold = 0;
+    var device = new PowerLossContainerDevice();
+    using (var provider = Open(device, options))
+      WriteFile(provider, "victim", Pattern(10_000, 1));
+    device = device.SimulatePowerLoss();
+    PowerLossContainerDevice torn;
+    using (var provider = Open(device, options))
+    {
+      // One group: a record that the crash tears, and a deletion that it keeps.
+      provider.CreateDirectory("first-x");
+      provider.DeleteFile("victim");
+      provider.SyncDirectory("");
+      torn = device.SimulatePowerLoss();
+    }
+    var journal = torn.ReadDurable(ContainerFormat.DataStart, (int)options.JournalSize);
+    var name = journal.AsSpan().IndexOf("first-x"u8);
+    Assert.That(name, Is.GreaterThan(0));
+    torn.Damage(ContainerFormat.DataStart + name, 1);
+    PowerLossContainerDevice crashed;
+    using (var provider = Open(torn, options))
+    {
+      Assert.That(provider.FileExists("victim"), Is.True);
+      // A record of the same length, with the torn one's sequence number unless the epoch changed.
+      provider.CreateDirectory("other-x");
+      provider.SyncDirectory("");
+      crashed = torn.SimulatePowerLoss();
+    }
+    using var reopened = Open(crashed, options);
+    Assert.That(reopened.DirectoryExists("other-x"), Is.True);
+    Assert.That(reopened.ReadAllBytes("victim"), Is.EqualTo(Pattern(10_000, 1)));
+  }
+
+  /// <summary>
+  /// Closing makes bytes written in place durable too, though they change no metadata.
+  /// </summary>
+  [Test]
+  public void ClosingMakesBytesWrittenInPlaceDurable()
+  {
+    var device = new PowerLossContainerDevice();
+    using (var provider = Open(device))
+      WriteFile(provider, "a", Pattern(10_000, 1));
+    device = device.SimulatePowerLoss();
+    using (var provider = Open(device))
+    {
+      using var stream = provider.CreateFileStream("a", FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+      stream.Write(Pattern(1000, 2), 0, 1000);
+    }
+    var expected = Pattern(10_000, 1);
+    Pattern(1000, 2).CopyTo(expected, 0);
+    using var reopened = Open(device.SimulatePowerLoss());
+    Assert.That(reopened.ReadAllBytes("a"), Is.EqualTo(expected));
+  }
+
+  /// <summary>
+  /// The close writes a trusted length for every changed file, which can be more than the journal holds: a
+  /// checkpoint makes room, and the next open finds a clean close.
+  /// </summary>
+  [Test]
+  public void ClosingManyChangedFilesFitsASmallJournal()
+  {
+    const int count = 5000;
+    var device = new PowerLossContainerDevice();
+    using (var provider = Open(device))
+    {
+      for (var i = 0; i < count; ++i)
+        WriteFile(provider, $"f{i}", Pattern(16, i), sync: false);
+    }
+    using var reopened = Open(device.SimulatePowerLoss());
+    Assert.That(reopened.CheckpointCount, Is.Zero, "a clean close needs no recovery");
+    for (var i = 0; i < count; i += 499)
+      Assert.That(reopened.ReadAllBytes($"f{i}"), Is.EqualTo(Pattern(16, i)));
+    reopened.CheckConsistency();
+  }
+
+  /// <summary>
+  /// Invalid options fail an open after the container file opened, and the failure closes the file.
+  /// </summary>
+  [Test]
+  public void InvalidOptionsLeaveTheContainerClosed()
+  {
+    var directory = Path.Combine(TestContext.CurrentContext.WorkDirectory, $"single-file-{Guid.NewGuid():N}");
+    var path = Path.Combine(directory, "data.ztdb");
+    try
+    {
+      Assert.Throws<ArgumentOutOfRangeException>(
+          () => SingleFileStreamProvider.Open(path, new SingleFileOptions { JournalSize = 1 }));
+      using var provider = SingleFileStreamProvider.Open(path);
+      WriteFile(provider, "a", Pattern(10, 1));
     }
     finally
     {

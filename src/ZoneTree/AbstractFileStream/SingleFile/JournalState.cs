@@ -36,8 +36,10 @@ internal sealed class MirrorFile
 }
 
 /// <summary>What a journal replay found.</summary>
+/// <param name="HasTornSuffix">True if a valid record of the epoch follows the replayed prefix: a crash tore a group
+/// and kept a later record of it.</param>
 internal readonly record struct ReplayResult(
-    long LastSequence, long EndOffset, long LastGroup, bool EndsWithClose, int RecordCount);
+    long LastSequence, long EndOffset, long LastGroup, bool EndsWithClose, int RecordCount, bool HasTornSuffix);
 
 /// <summary>
 /// The file table that the snapshot and the journal records describe. The provider applies each record it appends,
@@ -317,7 +319,32 @@ internal sealed class JournalState
             $"The single-file container '{path}' is damaged: its journal ends at record {lastSequence}, " +
             $"but a later group says that record {durable} was durable.");
     }
-    return new ReplayResult(lastSequence, end, group, endsWithClose, count);
+    return new ReplayResult(lastSequence, end, group, endsWithClose, count, HasRecordAfter(region, end, epoch));
+  }
+
+  /// <summary>
+  /// Tells whether a valid record of the epoch starts anywhere after the offset. A torn group can keep such a
+  /// record after the one that ends the replay, with the sequence number that the next record takes. If the next
+  /// session appended again where the replay ended, under the same epoch, a record that exactly covered the torn
+  /// one would make a later replay take the stale record as its successor.
+  /// </summary>
+  static bool HasRecordAfter(ReadOnlySpan<byte> region, int offset, long epoch)
+  {
+    Span<byte> magic = stackalloc byte[sizeof(uint)];
+    BinaryPrimitives.WriteUInt32LittleEndian(magic, ContainerFormat.RecordMagic);
+    // The magic follows the record's length.
+    var from = offset + sizeof(uint);
+    while (from < region.Length)
+    {
+      var found = region[from..].IndexOf(magic);
+      if (found < 0)
+        return false;
+      var start = from + found - sizeof(uint);
+      if (TryParseRecord(region[start..], epoch, out _, out _, out _))
+        return true;
+      from += found + 1;
+    }
+    return false;
   }
 
   /// <summary>Writes the snapshot: the whole state, with the generation that will point to it.</summary>
