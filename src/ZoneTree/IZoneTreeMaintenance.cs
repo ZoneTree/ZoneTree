@@ -109,6 +109,28 @@ public interface IZoneTreeMaintenance<TKey, TValue>
   TKey[] GetDiskSplitKeys(in TKey lower, in TKey upper, int partCount);
 
   /// <summary>
+  /// Estimates the records whose keys are in [<paramref name="lower"/>, <paramref name="upper"/>) over every segment:
+  /// the disk segments as <see cref="CountDiskRecords"/> estimates them from their sparse arrays, and the mutable and
+  /// read-only segments in memory by a walk of their leaves, without locks. Records not merged to disk yet count too,
+  /// so a range just loaded has its estimate before any merge. A key stored in several segments counts once in each.
+  /// </summary>
+  /// <param name="lower">The inclusive lower bound.</param>
+  /// <param name="upper">The exclusive upper bound.</param>
+  /// <returns>The estimated number of records in the range.</returns>
+  long CountRecords(in TKey lower, in TKey upper);
+
+  /// <summary>
+  /// Returns keys that split the records with keys in [<paramref name="lower"/>, <paramref name="upper"/>) into
+  /// <paramref name="partCount"/> parts of about equal record counts, as <see cref="GetDiskSplitKeys"/> does, over the
+  /// segments in memory too: the keys they offer are first keys of their leaves.
+  /// </summary>
+  /// <param name="lower">The inclusive lower bound.</param>
+  /// <param name="upper">The exclusive upper bound.</param>
+  /// <param name="partCount">The number of parts.</param>
+  /// <returns>The split keys.</returns>
+  TKey[] GetSplitKeys(in TKey lower, in TKey upper, int partCount);
+
+  /// <summary>
   /// true if merge operation is running, otherwise false.
   /// </summary>
   bool IsMerging { get; }

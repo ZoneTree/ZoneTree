@@ -72,13 +72,50 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
     }
   }
 
+  /// <summary>
+  /// The segments in memory: the mutable one, then the read-only ones, newest first. A segment that moves
+  /// meanwhile can be in both or neither, which estimates tolerate.
+  /// </summary>
+  IReadOnlySegment<TKey, TValue>[] GetMemorySegments()
+  {
+    var readOnly = ReadOnlySegmentQueue.ToLastInFirstArray();
+    var segments = new IReadOnlySegment<TKey, TValue>[readOnly.Length + 1];
+    segments[0] = MutableSegment;
+    readOnly.CopyTo(segments, 1);
+    return segments;
+  }
+
+  public long CountRecords(in TKey lower, in TKey upper)
+  {
+    var count = CountDiskRecords(in lower, in upper, estimate: true);
+    foreach (var segment in GetMemorySegments())
+      count += segment.SampleRecords(in lower, in upper, 0, null, null);
+    return count;
+  }
+
+  public TKey[] GetSplitKeys(in TKey lower, in TKey upper, int partCount)
+  {
+    while (true)
+    {
+      try
+      {
+        return GetSplitKeysOnce(in lower, in upper, partCount, includeMemory: true);
+      }
+      catch (DiskSegmentIsDroppingException)
+      {
+        // A merge replaced a segment. Its records are in the newer disk segments.
+        continue;
+      }
+    }
+  }
+
   public TKey[] GetDiskSplitKeys(in TKey lower, in TKey upper, int partCount)
   {
     while (true)
     {
       try
       {
-        return GetDiskSplitKeysOnce(in lower, in upper, partCount);
+        return GetSplitKeysOnce(in lower, in upper, partCount, includeMemory: false);
       }
       catch (DiskSegmentIsDroppingException)
       {
@@ -93,7 +130,7 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
   /// records, each standing for the records up to the next one; the split keys are their
   /// weighted quantiles.
   /// </summary>
-  TKey[] GetDiskSplitKeysOnce(in TKey lower, in TKey upper, int partCount)
+  TKey[] GetSplitKeysOnce(in TKey lower, in TKey upper, int partCount, bool includeMemory)
   {
     if (partCount < 2)
       return [];
@@ -101,6 +138,16 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
     var firsts = new long[segments.Length];
     var counts = new long[segments.Length];
     long total = 0;
+    // The segments in memory offer first keys of their leaves, each with the records up to the next.
+    List<TKey> memoryKeys = null;
+    List<long> memoryRecords = null;
+    if (includeMemory)
+    {
+      memoryKeys = [];
+      memoryRecords = [];
+      foreach (var segment in GetMemorySegments())
+        total += segment.SampleRecords(in lower, in upper, SplitKeySamplesPerPart * partCount, memoryKeys, memoryRecords);
+    }
     for (var i = 0; i < segments.Length; ++i)
     {
       var segment = segments[i];
@@ -117,6 +164,12 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
 
     var keys = new List<TKey>();
     var weights = new List<double>();
+    if (memoryKeys != null)
+    {
+      keys.AddRange(memoryKeys);
+      foreach (var records in memoryRecords)
+        weights.Add(records);
+    }
     for (var i = 0; i < segments.Length; ++i)
     {
       var count = counts[i];
