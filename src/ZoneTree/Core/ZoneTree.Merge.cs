@@ -552,9 +552,9 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
   {
     if (newDiskSegment.Length > Options.DiskSegmentMaxItemCount)
     {
+      // The record also empties the disk segment, whose parts the new segment reuses.
       BottomSegmentQueue.Enqueue(newDiskSegment);
       MetaWal.EnqueueBottomSegment(newDiskSegment.SegmentId);
-      MetaWal.NewDiskSegment(0);
       DiskSegment = new NullDiskSegment<TKey, TValue>();
     }
     else

@@ -42,6 +42,17 @@ internal sealed class MvccTransaction<TKey, TValue> :
   bool IsStatusStored;
 
   /// <summary>
+  /// The keys of the running <see cref="TryAdd"/> calls, created by the first. Guarded by
+  /// <see cref="AddLock"/>.
+  /// </summary>
+  List<TKey> AddingKeys;
+
+  /// <summary>
+  /// The monitor that TryAdd calls of one key wait on, so they run one at a time.
+  /// </summary>
+  readonly object AddLock = new();
+
+  /// <summary>
   /// True once a write failed in the storage tree. The transaction is rolled back,
   /// and a commit that waited for the write fails.
   /// </summary>
@@ -268,13 +279,21 @@ internal sealed class MvccTransaction<TKey, TValue> :
     Exception failure;
     try
     {
-      if (ReadVisible(in key, out existingValue))
+      EnterAdd(in key);
+      try
       {
-        AddReadKey(in key);
-        return false;
+        if (ReadVisible(in key, out existingValue))
+        {
+          AddReadKey(in key);
+          return false;
+        }
+        // The write protects the absence the decision depends on, so the key joins only the written keys.
+        failure = WriteInOperation(in key, VersionedValue<TValue>.FromValue(in value));
       }
-      // The write protects the absence the decision depends on, so the key joins only the written keys.
-      failure = WriteInOperation(in key, VersionedValue<TValue>.FromValue(in value));
+      finally
+      {
+        ExitAdd(in key);
+      }
     }
     finally
     {
@@ -283,6 +302,55 @@ internal sealed class MvccTransaction<TKey, TValue> :
     if (failure != null)
       RollbackAndThrow(failure);
     return true;
+  }
+
+  /// <summary>
+  /// Starts a TryAdd of the key, after the running TryAdd calls of the key end, so TryAdd calls of
+  /// one key read and write it one at a time. TryAdd calls of other keys run with it.
+  /// </summary>
+  /// <remarks>
+  /// Other writes of the transaction do not wait: an upsert or a deletion of the key on another
+  /// thread while a TryAdd of it runs is a race of the caller's, and either write can stay.
+  /// </remarks>
+  void EnterAdd(in TKey key)
+  {
+    lock (AddLock)
+    {
+      while (IsAdding(in key))
+        Monitor.Wait(AddLock);
+      (AddingKeys ??= new()).Add(key);
+    }
+  }
+
+  void ExitAdd(in TKey key)
+  {
+    lock (AddLock)
+    {
+      var comparer = Tree.KeyComparer;
+      for (var i = 0; i < AddingKeys.Count; ++i)
+      {
+        if (comparer.Compare(AddingKeys[i], key) == 0)
+        {
+          AddingKeys.RemoveAt(i);
+          break;
+        }
+      }
+      Monitor.PulseAll(AddLock);
+    }
+  }
+
+  // Called under AddLock. The running TryAdd calls are few: at most one per thread.
+  bool IsAdding(in TKey key)
+  {
+    if (AddingKeys == null)
+      return false;
+    var comparer = Tree.KeyComparer;
+    foreach (var adding in AddingKeys)
+    {
+      if (comparer.Compare(adding, key) == 0)
+        return true;
+    }
+    return false;
   }
 
   public bool TryGetForInsert(in TKey key, out TValue value)
@@ -425,16 +493,7 @@ internal sealed class MvccTransaction<TKey, TValue> :
         // A transaction whose status record failed to store cannot commit anyway.
         if (WrittenKeys != null && !IsStatusStored)
           return false;
-        // The pending status goes through the write ahead log, as for a first write. The commit syncs
-        // the log before the disk segment holds the versions, so until the commit record deletes the
-        // status, a crash leaves them rolled back. Kept out of the ingested records, it does not make
-        // the merge rewrite the first part of the disk segment, where status records sort.
-        if (WrittenKeys == null)
-        {
-          WrittenKeys = new KeyList<TKey>(Tree.KeyComparer);
-          Tree.OnFirstWrite(this);
-          IsStatusStored = true;
-        }
+        // The status record waits for the commit, which stores it once the segment holds versions.
         IngestSegment = Tree.AddIngestSegment();
         return true;
       }
@@ -446,10 +505,36 @@ internal sealed class MvccTransaction<TKey, TValue> :
   }
 
   /// <summary>
+  /// Stores the pending status record of a transaction whose writes went to the ingest segment, as a
+  /// first write does, unless a write before the ingest stored it. Called by the commit, after the
+  /// operations stopped, once the segment holds versions, before they go to the storage tree. An ingest
+  /// that wrote nothing so leaves a transaction without writes, which commits at its snapshot.
+  /// </summary>
+  /// <remarks>
+  /// The status goes through the write ahead log, which the commit syncs before the merged disk segment
+  /// holds the versions, so until the commit record deletes the status, a crash leaves them rolled back.
+  /// Kept out of the ingested records, it does not make the merge rewrite the first part of the disk
+  /// segment, where status records sort.
+  /// </remarks>
+  internal void StoreIngestStatus()
+  {
+    lock (WriteSetLock)
+    {
+      // A write before the ingest stored it: EnableIngest refuses a transaction whose status
+      // failed to store.
+      if (WrittenKeys != null)
+        return;
+      WrittenKeys = new KeyList<TKey>(Tree.KeyComparer);
+      Tree.OnFirstWrite(this);
+      IsStatusStored = true;
+    }
+  }
+
+  /// <summary>
   /// Writes the records of the ingest segment through the storage tree and its write ahead log, as the
-  /// writes would have gone without the segment, after the status record that <see cref="EnableIngest"/>
-  /// stored. Called by the commit, after the operations stopped, when the segment cannot be ingested.
-  /// The caller removes the segment afterward.
+  /// writes would have gone without the segment, after the status record that
+  /// <see cref="StoreIngestStatus"/> stored. Called by the commit, after the operations stopped, when
+  /// the segment cannot be ingested. The caller removes the segment afterward.
   /// </summary>
   internal void WriteIngestedRecordsToStorage(
       VersionedKey<TKey>[] keys, VersionedValue<TValue>[] values, int count)

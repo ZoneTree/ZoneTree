@@ -262,17 +262,19 @@ internal sealed class MvccTransactionIterator<TKey, TValue> : ITransactionIterat
     if (!found)
     {
       HasCurrent = false;
-      // An exhausted iterator has read up to its bound,
+      // An exhausted iterator has read up to its bound, which it read only if inclusive,
       // or up to the end of the key space.
       if (IsReverse)
       {
         Range.Low = Bound;
         Range.HasLow = HasBound;
+        Range.IsLowExclusive = HasBound && !IsBoundInclusive;
       }
       else
       {
         Range.High = Bound;
         Range.HasHigh = HasBound;
+        Range.IsHighExclusive = HasBound && !IsBoundInclusive;
       }
     }
     // Every key examined during the call joins the read set,
@@ -565,11 +567,13 @@ internal sealed class MvccTransactionIterator<TKey, TValue> : ITransactionIterat
     {
       Range.Low = key;
       Range.HasLow = true;
+      Range.IsLowExclusive = false;
     }
     else
     {
       Range.High = key;
       Range.HasHigh = true;
+      Range.IsHighExclusive = false;
     }
   }
 

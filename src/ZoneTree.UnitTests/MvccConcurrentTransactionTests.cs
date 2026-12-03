@@ -51,6 +51,66 @@ public sealed class MvccConcurrentTransactionTests
     Assert.That(read.Range(0, 20_000).Count(), Is.EqualTo(20_000 - (20_000 + 2) / 3));
   }
 
+  /// <summary>
+  /// Runs the actions on their own threads, which start each key together, for every key.
+  /// </summary>
+  static void RunTogether(int keyCount, params Action<int>[] actions)
+  {
+    var failures = new ConcurrentQueue<Exception>();
+    using var barrier = new Barrier(actions.Length);
+    var threads = actions.Select(action => new Thread(() =>
+    {
+      for (var key = 0; key < keyCount; ++key)
+      {
+        barrier.SignalAndWait();
+        try
+        {
+          action(key);
+        }
+        catch (Exception e)
+        {
+          failures.Enqueue(e);
+        }
+      }
+    })).ToArray();
+    foreach (var thread in threads)
+      thread.Start();
+    foreach (var thread in threads)
+      thread.Join();
+    Assert.That(failures, Is.Empty);
+  }
+
+  /// <summary>
+  /// TryAdd calls of one key in one transaction read and write it one at a time: one of them adds
+  /// the key, and the others see its value.
+  /// </summary>
+  [Test]
+  public void ConcurrentTryAddsOfOneKeyAddItOnce()
+  {
+    const int keyCount = 300;
+    using var tree = OpenTree();
+    using var transaction = tree.BeginTransaction();
+    var addCounts = new int[keyCount];
+    var addedValues = new int[keyCount];
+    var actions = Enumerable.Range(1, Math.Clamp(Environment.ProcessorCount, 4, 16))
+        .Select(value => (Action<int>)(key =>
+        {
+          if (!transaction.TryAdd(key, value, out _))
+            return;
+          Interlocked.Increment(ref addCounts[key]);
+          addedValues[key] = value;
+        }))
+        .ToArray();
+    RunTogether(keyCount, actions);
+    Assert.That(addCounts, Is.All.EqualTo(1));
+    for (var key = 0; key < keyCount; ++key)
+    {
+      Assert.That(transaction.TryGet(key, out var value), Is.True);
+      Assert.That(value, Is.EqualTo(addedValues[key]));
+    }
+    transaction.Commit();
+  }
+
   [Test]
   public void ConcurrentReadsOfOneTransactionKeepTheWholeReadSet()
   {

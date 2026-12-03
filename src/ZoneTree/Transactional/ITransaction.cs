@@ -67,6 +67,11 @@ public interface ITransaction<TKey, TValue> : IReadTransaction<TKey, TValue>
   /// none is written like <see cref="Upsert"/> writes it, and the write protects it: a transaction that
   /// committed or prepared a write to it after this one's snapshot sets <see cref="HasConflict"/>, and the
   /// commit fails. So it costs one operation, and the key is kept once, among the written keys.
+  /// <para>
+  /// Concurrent TryAdd calls of one key in the transaction run one at a time, so one of them writes. An
+  /// <see cref="Upsert"/> or <see cref="Delete"/> of the key on another thread of the transaction is not
+  /// ordered with a running TryAdd of it: either write can stay.
+  /// </para>
   /// </remarks>
   /// <param name="key">The key.</param>
   /// <param name="value">The value to write when the key has none.</param>

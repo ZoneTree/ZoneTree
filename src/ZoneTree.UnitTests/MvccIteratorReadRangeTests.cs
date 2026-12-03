@@ -91,6 +91,32 @@ public sealed class MvccIteratorReadRangeTests
     iterator.Dispose();
   }
 
+  /// <summary>
+  /// An iterator reads its bound only if the bound is inclusive, so only then does a commit of
+  /// the bound key, an update of a stored key or an insert of a new one, conflict.
+  /// </summary>
+  [Test]
+  public void AnExclusiveBoundDoesNotJoinTheReadSet(
+      [Values] bool reverse,
+      [Values] bool isBoundInclusive,
+      [Values] bool isBoundStored)
+  {
+    using var tree = CreateTree();
+    using var tx = tree.BeginTransaction(TransactionIsolationLevel.Serializable);
+    // The tree holds the even keys: the iterator reads 10 to 18, and stops at the bound.
+    var bound = reverse ?
+        (isBoundStored ? 8 : 9) :
+        (isBoundStored ? 20 : 19);
+    using (var iterator = reverse ? tx.CreateReverseIterator() : tx.CreateIterator())
+    {
+      iterator.Seek(reverse ? 18 : 10, bound, isBoundInclusive);
+      Assert.That(ReadAll(iterator), Is.EqualTo(isBoundInclusive && isBoundStored ? 6 : 5));
+    }
+    Write(tree, bound);
+    tx.Upsert(100, 100);
+    Assert.That(tx.TryCommit(), Is.EqualTo(!isBoundInclusive));
+  }
+
   [Test]
   public void AReverseRangeJoinsTheReadSet([Values] bool dispose)
   {

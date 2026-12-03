@@ -10,6 +10,8 @@ internal sealed class Lock
 
   public void Exit() => Monitor.Exit(this);
 
+  public bool IsHeldByCurrentThread => Monitor.IsEntered(this);
+
   public Scope EnterScope()
   {
     Monitor.Enter(this);
