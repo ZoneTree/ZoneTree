@@ -870,4 +870,47 @@ public sealed class SingleFileContainerTests
       Directory.Delete(directory, true);
     }
   }
+
+  /// <summary>
+  /// A sync of a small file asks the journal worker to write the journal while it syncs the file's own range, then
+  /// waits for the worker. A sync of a large file syncs the whole container instead, which makes the small file's
+  /// records durable without the worker, so the worker can wake to find nothing to do. Each waiter must still wake.
+  /// </summary>
+  [Test]
+  [HangTimeout(60)]
+  public void AJournalWaiterWakesWhenAnotherSyncMakesItsRecordsDurable()
+  {
+    var options = SingleFileTestOptions.Small();
+    // Small files take the range path whenever other files hold unsynced bytes; large ones sync everything.
+    options.WholeSyncThreshold = 0;
+    options.RangeSyncLimit = 16 * 1024;
+    using var provider = Open(new PowerLossContainerDevice(), options);
+    var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+    Exception failure = null;
+    var threads = Enumerable.Range(0, 8).Select(t => new Thread(() =>
+    {
+      try
+      {
+        using var stream = provider.CreateFileStream($"f{t}", FileMode.Create, FileAccess.ReadWrite, FileShare.None);
+        var small = t % 2 == 0;
+        var bytes = Pattern(small ? 100 : 64 * 1024, t);
+        while (DateTime.UtcNow < deadline)
+        {
+          // Small files grow, which records their lengths; large ones rewrite their first bytes in place.
+          if (!small)
+            stream.Position = 0;
+          stream.Write(bytes, 0, bytes.Length);
+          stream.Flush(true);
+        }
+      }
+      catch (Exception e)
+      {
+        Interlocked.CompareExchange(ref failure, e, null);
+      }
+    })
+    { IsBackground = true }).ToList();
+    threads.ForEach(x => x.Start());
+    threads.ForEach(x => x.Join());
+    Assert.That(failure, Is.Null);
+  }
 }

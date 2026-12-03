@@ -686,6 +686,18 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
     }
   }
 
+  /// <summary>
+  /// Wakes the worker and the callers of <see cref="WaitJournalSync"/> after the durable sequence or the failure
+  /// changed. Any thread may make records durable, not only the worker: a sync of the whole container does, and the
+  /// worker then finds nothing to do and wakes nobody. A waiter that missed that change would sleep forever, with
+  /// the worker asleep too. Nothing takes another lock while it holds the worker lock, so callers may hold any.
+  /// </summary>
+  void WakeJournalWaiters()
+  {
+    lock (WorkerLock)
+      Monitor.PulseAll(WorkerLock);
+  }
+
   /// <summary>Waits until the records up to the sequence number are durable, or syncs them here if the worker cannot.</summary>
   void WaitJournalSync(long sequence)
   {
@@ -784,7 +796,10 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
   void MarkDurable(long sequence)
   {
     if (sequence > DurableSequence)
+    {
       Volatile.Write(ref DurableSequence, sequence);
+      WakeJournalWaiters();
+    }
     var done = 0;
     while (done < InFlight.Count && InFlight[done].LastSequence <= DurableSequence)
       ++done;
@@ -2107,8 +2122,10 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
 
   void Fail(Exception error)
   {
-    if (Failure == null)
-      Failure = error;
+    if (Failure != null)
+      return;
+    Failure = error;
+    WakeJournalWaiters();
   }
 
   void ThrowIfFailed()
