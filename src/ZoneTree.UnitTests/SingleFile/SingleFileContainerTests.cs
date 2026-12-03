@@ -913,4 +913,62 @@ public sealed class SingleFileContainerTests
     threads.ForEach(x => x.Join());
     Assert.That(failure, Is.Null);
   }
+
+  /// <summary>
+  /// Two syncs of the whole container that overlap both subtract the bytes they cover from the estimate of unsynced
+  /// bytes, which drops below zero. Closing still makes a later write in place durable.
+  /// </summary>
+  [Test]
+  public void ClosingAfterOverlappingSyncsMakesBytesWrittenInPlaceDurable()
+  {
+    var options = SingleFileTestOptions.For("whole");
+    var device = new PowerLossContainerDevice();
+    using (var provider = Open(device, options))
+    {
+      WriteFile(provider, "a", Pattern(10_000, 1));
+      WriteFile(provider, "b", Pattern(10_000, 2));
+    }
+    device = device.SimulatePowerLoss();
+    using (var provider = Open(device, options))
+    {
+      using var a = provider.CreateFileStream("a", FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+      using var b = provider.CreateFileStream("b", FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+      a.Write(Pattern(5000, 3), 0, 5000);
+      b.Write(Pattern(5000, 4), 0, 5000);
+      // b syncs the whole container while a's sync of it waits for the device.
+      var overlapped = false;
+      device.BeforeDurableChange = _ =>
+      {
+        if (overlapped)
+          return;
+        overlapped = true;
+        b.Flush(true);
+      };
+      a.Flush(true);
+      device.BeforeDurableChange = null;
+      Assert.That(overlapped, Is.True);
+      a.Position = 0;
+      a.Write(Pattern(100, 5), 0, 100);
+    }
+    var expected = Pattern(10_000, 1);
+    Pattern(5000, 3).CopyTo(expected, 0);
+    Pattern(100, 5).CopyTo(expected, 0);
+    using var reopened = Open(device.SimulatePowerLoss(), options);
+    Assert.That(reopened.ReadAllBytes("a"), Is.EqualTo(expected));
+  }
+
+  /// <summary>
+  /// Creation makes the new file's name durable before it writes the first header, so a container with a valid
+  /// header has a durable name, even if the creation stopped right after the header.
+  /// </summary>
+  [Test]
+  public void CreationMakesTheNameDurableBeforeTheFirstHeader()
+  {
+    var device = new PowerLossContainerDevice();
+    byte[] slot0 = null;
+    using var provider = SingleFileStreamProvider.Open(
+        device, SingleFileTestOptions.Small(), () => slot0 = device.ReadDurable(0, sizeof(ulong)));
+    Assert.That(slot0, Is.Not.Null);
+    Assert.That(slot0, Is.All.Zero, "no header yet when the name is made durable");
+  }
 }

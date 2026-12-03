@@ -11,10 +11,14 @@ public sealed class MappedTailFileTests
   /// The view of a mapping at an offset that is not a multiple of the mapping granularity starts below the offset,
   /// as the view of a tail file in a single-file container does on Windows. The tail block lands at the offset.
   /// </summary>
+  /// <remarks>
+  /// The offset keeps the header's 64-bit volatile store aligned, which ARM64 requires, as a container's 4 KiB
+  /// blocks do.
+  /// </remarks>
   [Test]
   public void TheTailBlockLandsAtTheMappedOffset()
   {
-    const int offset = 100;
+    const int offset = 128;
     const int capacity = 64;
     var path = Path.Combine(TestContext.CurrentContext.WorkDirectory, $"mapped-tail-{Guid.NewGuid():N}.bin");
     try

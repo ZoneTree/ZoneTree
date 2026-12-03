@@ -113,6 +113,11 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
   // Bytes written to the device and not yet covered by a sync: an estimate that chooses the sync path.
   long UnsyncedBytes;
 
+  // Set after a write of file data reaches the device, and cleared before a sync of the whole container, which
+  // covers every write that set it before. The close syncs while it is set. Overlapping syncs can subtract the same
+  // bytes from the estimate above, so the estimate cannot tell.
+  volatile bool HasUnsyncedWrites;
+
   // The end of the space the device holds allocated, and whether reserving more still works.
   long ReservedEnd;
 
@@ -246,9 +251,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
           BinaryPrimitives.ReadUInt64LittleEndian(slot0) != ContainerFormat.HeaderMagic)
         throw ContainerFormat.Corrupt(Device.Path, "neither header slot is valid, or it is not a container.");
       // Read-only, the container is the empty one that a writable open would create.
-      Initialize();
-      if (!IsReadOnly)
-        afterCreate?.Invoke();
+      Initialize(afterCreate);
       return;
     }
     if (second == null || (first != null && first.Generation > second.Generation))
@@ -434,7 +437,9 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
     Names.Add(file.Name, inode);
   }
 
-  void Initialize()
+  /// <param name="afterCreate">Makes the new file's name durable. It runs before the first header is written, so a
+  /// container with a valid header has a durable name, even if the creation stopped after the header.</param>
+  void Initialize(Action afterCreate)
   {
     var journalSize = Options.JournalSize;
     Header = new ContainerHeader
@@ -459,6 +464,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
         Device.Write(Header.JournalOffset + position, zeros.AsSpan(0, (int)Math.Min(zeros.Length, journalSize - position)));
       Device.Write(Header.SnapshotOffset, snapshot);
       Device.Sync();
+      afterCreate?.Invoke();
       var header = Header.Serialize();
       Device.Write(0, header);
       Device.Sync();
@@ -770,6 +776,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
         covered = LastSequence;
       }
       unsynced = Volatile.Read(ref UnsyncedBytes);
+      HasUnsyncedWrites = false;
     }
     try
     {
@@ -1179,6 +1186,8 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
       // A failed write may have changed some of the range, so the range counts as unsynced either way.
       inode.MarkDirty(position, at);
       Interlocked.Add(ref UnsyncedBytes, at - position);
+      if (!HasUnsyncedWrites)
+        HasUnsyncedWrites = true;
       UpdateHash(inode, position, data[..(int)(at - position)]);
       if (at > inode.Length)
         Volatile.Write(ref inode.Length, at);
@@ -1702,10 +1711,10 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
     }
     lock (MetaLock)
     {
-      inode.ClearExtents();
-      inode.AddExtent(target);
+      inode.ReplaceExtents(target);
       inode.MarkDirty(0, inode.Length);
       Interlocked.Add(ref UnsyncedBytes, inode.Length);
+      HasUnsyncedWrites = true;
     }
     return old;
   }
@@ -2174,7 +2183,7 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
       if (Failure == null)
       {
         var changesMetadata = Volatile.Read(ref LastSequence) > SessionStartSequence;
-        if (changesMetadata || Volatile.Read(ref UnsyncedBytes) > 0)
+        if (changesMetadata || HasUnsyncedWrites)
           SyncAll();
         if (changesMetadata)
           RecordCleanClose();

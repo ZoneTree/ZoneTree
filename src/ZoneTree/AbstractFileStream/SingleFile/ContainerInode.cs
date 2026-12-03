@@ -137,6 +137,18 @@ internal sealed class ContainerInode
     return removed;
   }
 
+  /// <summary>
+  /// Replaces the extents with one that holds the same bytes, for a file whose data moved. Readers find the new map
+  /// before the version changes, so a read that saw the new version reads the new map, and one that saw the old
+  /// version reads again. The caller frees the old extents afterwards.
+  /// </summary>
+  public void ReplaceExtents(Extent extent)
+  {
+    RecordedExtents = 0;
+    Volatile.Write(ref Map, ExtentMap.Empty.Add(extent));
+    Interlocked.Increment(ref LayoutVersion);
+  }
+
   public void ClearExtents()
   {
     Interlocked.Increment(ref LayoutVersion);
