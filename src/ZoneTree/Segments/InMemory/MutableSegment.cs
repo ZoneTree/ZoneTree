@@ -253,24 +253,10 @@ public sealed class MutableSegment<TKey, TValue> : IMutableSegment<TKey, TValue>
       var opIndexes = ArrayPool<long>.Shared.Rent(keys.Length);
       try
       {
+        for (var i = 0; i < keys.Length; ++i)
+          AddToBloomFilter(in keys[i]);
         var written = 0;
-        try
-        {
-          for (var i = 0; i < keys.Length; ++i)
-            AddToBloomFilter(in keys[i]);
-          BPlusTree.UpsertMany(keys, values, opIndexes, ref written);
-        }
-        catch
-        {
-          // The WAL records the writes the tree holds before one failed, as single writes would have.
-          // The failure of the write is the one to report.
-          if (written > 0)
-          {
-            try { WriteAheadLog.AppendBatch(keys[..written], values[..written], opIndexes.AsSpan(0, written)); }
-            catch { /* The WAL's failure is sticky, and its next write reports it. */ }
-          }
-          throw;
-        }
+        BPlusTree.UpsertMany(keys, values, opIndexes, ref written);
         WriteAheadLog.AppendBatch(keys, values, opIndexes.AsSpan(0, keys.Length));
       }
       finally
@@ -311,23 +297,10 @@ public sealed class MutableSegment<TKey, TValue> : IMutableSegment<TKey, TValue>
       var values = ArrayPool<TValue>.Shared.Rent(keys.Length);
       try
       {
+        for (var i = 0; i < keys.Length; ++i)
+          AddToBloomFilter(in keys[i]);
         var written = 0;
-        try
-        {
-          for (var i = 0; i < keys.Length; ++i)
-            AddToBloomFilter(in keys[i]);
-          BPlusTree.DeleteMany(keys, values, opIndexes, ref written, MarkValueDeleted);
-        }
-        catch
-        {
-          // As in UpsertMany, the WAL records the deletions the tree holds before one failed.
-          if (written > 0)
-          {
-            try { WriteAheadLog.AppendBatch(keys[..written], values.AsSpan(0, written), opIndexes.AsSpan(0, written)); }
-            catch { /* The WAL's failure is sticky, and its next write reports it. */ }
-          }
-          throw;
-        }
+        BPlusTree.DeleteMany(keys, values, opIndexes, ref written, MarkValueDeleted);
         WriteAheadLog.AppendBatch(keys, values.AsSpan(0, keys.Length), opIndexes.AsSpan(0, keys.Length));
       }
       finally

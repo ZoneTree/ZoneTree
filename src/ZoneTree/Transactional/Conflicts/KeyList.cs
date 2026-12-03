@@ -9,10 +9,10 @@ namespace ZoneTree.Transactional.Conflicts;
 /// keys need no compaction or sorting, so collecting them takes linear work.
 /// </summary>
 /// <remarks>
-/// The keys are sorted in a copy. A sort can lose an element when the comparer throws,
-/// and a rollback reads the list to find every key the transaction wrote. A large
-/// list is sorted on several threads, because its sort holds a commit or the writes
-/// of the transaction while it runs.
+/// The keys are sorted in a copy, which is returned, and the list keeps them for a
+/// rollback, which reads it to find every key the transaction wrote. A large list is
+/// sorted on several threads, because its sort holds a commit or the writes of the
+/// transaction while it runs.
 /// </remarks>
 internal sealed class KeyList<TKey>
 {
@@ -127,16 +127,8 @@ internal sealed class KeyList<TKey>
   void Merge(TKey[] source, int start, int middle, int end, TKey[] target)
   {
     var (i, j, k) = (start, middle, start);
-    try
-    {
-      while (i < middle && j < end)
-        target[k++] = Comparer.Compare(source[j], source[i]) < 0 ? source[j++] : source[i++];
-    }
-    catch (Exception e)
-    {
-      // Array.Sort reports a failed comparison this way too.
-      throw new InvalidOperationException("Failed to compare two keys.", e);
-    }
+    while (i < middle && j < end)
+      target[k++] = Comparer.Compare(source[j], source[i]) < 0 ? source[j++] : source[i++];
     Array.Copy(source, i, target, k, middle - i);
     Array.Copy(source, j, target, k + middle - i, end - j);
   }

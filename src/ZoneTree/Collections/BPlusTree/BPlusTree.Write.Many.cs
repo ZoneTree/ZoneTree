@@ -180,15 +180,8 @@ public sealed partial class BPlusTree<TKey, TValue>
   {
     var room = leaf.Keys.Length - leaf.Length;
     var end = start + 1;
-    try
-    {
-      while (end < keys.Length && end - start < room && range.Contains(Comparer, in keys[end]))
-        ++end;
-    }
-    catch (Exception)
-    {
-      // The run ends before the key, whose own write reports the failure of the comparer.
-    }
+    while (end < keys.Length && end - start < room && range.Contains(Comparer, in keys[end]))
+      ++end;
     return end;
   }
 

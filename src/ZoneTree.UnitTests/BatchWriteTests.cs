@@ -292,10 +292,9 @@ public sealed class BatchWriteTests
   }
 
   [Test]
-  public void BPlusTreeBatchUpdatesInOrderAndReportsAFailedComparison()
+  public void BPlusTreeBatchUpdatesInOrder()
   {
-    var comparer = new FailingComparer();
-    var tree = new BPlusTree<int, int>(comparer, BPlusTreeLockMode.NodeLevelMonitor, null, 4, 4);
+    var tree = new BPlusTree<int, int>(new Int32ComparerAscending(), BPlusTreeLockMode.NodeLevelMonitor, null, 4, 4);
     var indexes = new long[6];
     var position = 0;
     tree.UpsertMany(new[] { 1, 2, 1, 3, 4, 2 }, new[] { 10, 20, 11, 30, 40, 21 }, indexes, ref position);
@@ -303,27 +302,5 @@ public sealed class BatchWriteTests
     Assert.That(tree.TryGetValue(1, out var one) && one == 11, Is.True);
     Assert.That(tree.TryGetValue(2, out var two) && two == 21, Is.True);
     Assert.That(indexes, Is.Ordered.Ascending);
-
-    comparer.FailOn = 7;
-    position = 0;
-    indexes = new long[3];
-    Assert.Throws<InvalidOperationException>(() =>
-        tree.UpsertMany(new[] { 5, 6, 7 }, new[] { 50, 60, 70 }, indexes, ref position));
-    Assert.That(position, Is.EqualTo(2), "the keys before the failed one are written");
-    Assert.That(tree.TryGetValue(6, out _), Is.True);
-    comparer.FailOn = int.MinValue;
-    Assert.That(tree.TryGetValue(7, out _), Is.False);
-  }
-
-  sealed class FailingComparer : IRefComparer<int>
-  {
-    public int FailOn { get; set; } = int.MinValue;
-
-    public int Compare(in int x, in int y)
-    {
-      if (x == FailOn || y == FailOn)
-        throw new InvalidOperationException("The comparer failed.");
-      return x.CompareTo(y);
-    }
   }
 }
