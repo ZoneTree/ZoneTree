@@ -555,8 +555,6 @@ internal sealed class MvccTransaction<TKey, TValue> :
     return merged;
   }
 
-  internal List<TKey> WrittenKeysForRollback => WrittenKeys.Items;
-
   public void Commit()
   {
     if (!TryCommit())

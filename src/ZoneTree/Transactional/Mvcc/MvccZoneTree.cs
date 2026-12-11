@@ -1045,21 +1045,12 @@ public sealed class MvccZoneTree<TKey, TValue> :
   /// <summary>
   /// Deletes the versions a rolled back transaction wrote, in batches of the storage tree's batched
   /// deletes: its write ahead log appends a batch at once, and its memory segment deletes the keys of one
-  /// leaf under one lock. The keys are deleted sorted and once each when they can be sorted, and as
-  /// written otherwise, since a comparer that fails must not lose a version.
+  /// leaf under one lock. The keys are deleted sorted and once each.
   /// </summary>
   void DeleteVersions(MvccTransaction<TKey, TValue> transaction)
   {
-    IReadOnlyList<TKey> keys;
-    try
-    {
-      keys = transaction.GetWrittenKeys();
-    }
-    catch (Exception)
-    {
-      keys = transaction.WrittenKeysForRollback;
-    }
-    var count = keys.Count;
+    var keys = transaction.GetWrittenKeys();
+    var count = keys.Length;
     var batch = new VersionedKey<TKey>[Math.Min(count, RollbackBatchSize)];
     var id = transaction.TransactionId;
     for (var start = 0; start < count; start += batch.Length)
