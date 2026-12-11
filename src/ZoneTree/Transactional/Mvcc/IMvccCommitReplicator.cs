@@ -10,7 +10,10 @@ namespace ZoneTree.Transactional.Mvcc;
 /// </summary>
 internal interface IMvccCommitReplicator<TKey>
 {
-  /// <summary>Reads what a commit wrote, its versions of the keys, before its commit point.</summary>
+  /// <summary>
+  /// Reads what a commit wrote, its versions of the keys, before its commit point. The keys are sorted and
+  /// distinct, and the tree's conflict index keeps the same array, so the replicator does not change it.
+  /// </summary>
   object Capture(long transactionId, TKey[] keys);
 
   /// <summary>

@@ -38,6 +38,12 @@ public sealed class MultiPartDiskSegment<TKey, TValue> : IDiskSegment<TKey, TVal
 
   HashSet<long> PendingDropExcludedPartIds;
 
+  /// <summary>
+  /// The parts that a deferred drop keeps, leased until the drop completes, or null. Guarded by
+  /// <see cref="DropLock"/>.
+  /// </summary>
+  List<IDiskSegment<TKey, TValue>> LeasedExcludedParts;
+
   readonly IReadOnlyList<IDiskSegment<TKey, TValue>> Parts;
 
   readonly TKey[] PartKeys;
@@ -276,7 +282,8 @@ public sealed class MultiPartDiskSegment<TKey, TValue> : IDiskSegment<TKey, TVal
   {
     lock (DropLock)
     {
-      if (!HasPendingDropPlan)
+      var isFirstRequest = !HasPendingDropPlan;
+      if (isFirstRequest)
       {
         HasPendingDropPlan = true;
         PendingDropExcludedPartIds = excludedPartIds is null
@@ -286,7 +293,53 @@ public sealed class MultiPartDiskSegment<TKey, TValue> : IDiskSegment<TKey, TVal
 
       if (IteratorLeaseState.RequestRetirement())
         CompleteDrop(PendingDropExcludedPartIds, reportFailure: false);
+      else if (isFirstRequest)
+        LeaseExcludedParts();
     }
+  }
+
+  /// <summary>
+  /// Leases the parts that a drop waiting for this segment's iterators keeps, until the drop completes.
+  /// </summary>
+  /// <remarks>
+  /// <para>
+  /// A merge that replaces this segment reuses some of its parts, so the drop keeps them. The new
+  /// segment drops a reused part once a later merge rewrites it, while the iterators of this segment,
+  /// which the drop waits for, can still read it: the lease makes that drop wait for them too.
+  /// </para>
+  /// <para>
+  /// Called under the drop lock, which the last iterator takes to complete the drop. A merge requests
+  /// the drop under the merger lock under which it published the new segment, so the parts belong to
+  /// a segment no merge replaced yet, and their drops are not requested.
+  /// </para>
+  /// </remarks>
+  void LeaseExcludedParts()
+  {
+    var excludedPartIds = PendingDropExcludedPartIds;
+    if (excludedPartIds == null || excludedPartIds.Count == 0)
+      return;
+    var leased = new List<IDiskSegment<TKey, TValue>>();
+    try
+    {
+      var len = Parts.Count;
+      for (var i = 0; i < len; ++i)
+      {
+        var part = Parts[i];
+        if (!excludedPartIds.Contains(part.SegmentId))
+          continue;
+        part.AttachIterator();
+        leased.Add(part);
+        // The drop that waits for the lease reports its failure.
+        part.DropFailureReporter ??= DropFailureReporter;
+      }
+    }
+    catch
+    {
+      foreach (var part in leased)
+        part.DetachIterator();
+      throw;
+    }
+    LeasedExcludedParts = leased;
   }
 
   void CompleteDrop(
@@ -315,6 +368,21 @@ public sealed class MultiPartDiskSegment<TKey, TValue> : IDiskSegment<TKey, TVal
         throw;
       DropFailureReporter?.Invoke(this, e);
     }
+    finally
+    {
+      // No iterator of this segment remains, even if the drop failed.
+      ReleaseExcludedParts();
+    }
+  }
+
+  void ReleaseExcludedParts()
+  {
+    var leased = LeasedExcludedParts;
+    if (leased == null)
+      return;
+    LeasedExcludedParts = null;
+    foreach (var part in leased)
+      part.DetachIterator();
   }
 
   void DropMeta()
@@ -335,6 +403,19 @@ public sealed class MultiPartDiskSegment<TKey, TValue> : IDiskSegment<TKey, TVal
   }
 
   public long GetFirstGreaterOrEqualPosition(in TKey key)
+      => GetFirstGreaterOrEqualPosition(in key, estimate: false);
+
+  /// <summary>
+  /// Estimates the position of the first key at or after a key from the part keys and the
+  /// part's sparse array, without reading the disk. See
+  /// <see cref="DiskSegment{TKey, TValue}.EstimateFirstGreaterOrEqualPosition"/>.
+  /// </summary>
+  internal long EstimateFirstGreaterOrEqualPosition(in TKey key)
+      => GetFirstGreaterOrEqualPosition(in key, estimate: true);
+
+  // Inlined into both callers, so the exact search keeps its code without the flag.
+  [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+  long GetFirstGreaterOrEqualPosition(in TKey key, bool estimate)
   {
     var sparseArrayLength = PartKeys.Length;
     (var right, var found) = SearchFirstGreaterOrEqualPositionInSparseArray(in key);
@@ -360,14 +441,45 @@ public sealed class MultiPartDiskSegment<TKey, TValue> : IDiskSegment<TKey, TVal
       return off2;
     }
 
-    var position = Parts[partIndex].GetFirstGreaterOrEqualPosition(in key);
-    if (position == Parts[partIndex].Length)
+    var part = Parts[partIndex];
+    var position = estimate
+        ? DiskSegmentEstimates.EstimateFirstGreaterOrEqualPosition(part, in key)
+        : part.GetFirstGreaterOrEqualPosition(in key);
+    if (position == part.Length)
       return Length;
 
     long off = 0;
     for (var i = 0; i < partIndex; ++i)
       off += Parts[i].Length;
     return off + position;
+  }
+
+  public long SeekEntry(in TKey key, out TKey foundKey, out TValue foundValue)
+  {
+    (var right, _) = SearchFirstGreaterOrEqualPositionInSparseArray(in key);
+    // Inside a part: the part searches and reads. Elsewhere the position is a part's
+    // first or last key, or the end.
+    if (right % 2 == 1 && right < PartKeys.Length)
+    {
+      var partIndex = right / 2;
+      var part = Parts[partIndex];
+      var position = part.SeekEntry(in key, out foundKey, out foundValue);
+      if (position < part.Length)
+      {
+        for (var i = 0; i < partIndex; ++i)
+          position += Parts[i].Length;
+        return position;
+      }
+    }
+    var result = GetFirstGreaterOrEqualPosition(in key);
+    if (result < Length)
+    {
+      GetEntry(result, out foundKey, out foundValue);
+      return result;
+    }
+    foundKey = default;
+    foundValue = default;
+    return result;
   }
 
   public IIndexedReader<TKey, TValue> GetIndexedReader()
@@ -395,6 +507,57 @@ public sealed class MultiPartDiskSegment<TKey, TValue> : IDiskSegment<TKey, TVal
 
     var key = Parts[partIndex].GetKey(localIndex);
     return key;
+  }
+
+  /// <summary>
+  /// A key at or a little before a position, from the part keys or the part's sparse array,
+  /// without reading the disk. See <see cref="DiskSegment{TKey, TValue}.GetKeyNear"/>.
+  /// </summary>
+  internal TKey GetKeyNear(long index)
+  {
+    long off = 0;
+    var partIndex = 0;
+    var len = Parts[partIndex].Length;
+    while (off + len <= index)
+    {
+      off += len;
+      ++partIndex;
+      len = Parts[partIndex].Length;
+    }
+    var localIndex = index - off;
+    if (localIndex == 0)
+      return PartKeys[partIndex * 2];
+    if (localIndex == len - 1)
+      return PartKeys[partIndex * 2 + 1];
+    return DiskSegmentEstimates.GetKeyNear(Parts[partIndex], localIndex);
+  }
+
+  public void GetEntry(long index, out TKey key, out TValue value)
+  {
+    long off = 0;
+    var partIndex = 0;
+    var len = Parts[partIndex].Length;
+    while (off + len <= index)
+    {
+      off += len;
+      ++partIndex;
+      len = Parts[partIndex].Length;
+    }
+    var localIndex = index - off;
+
+    if (localIndex == 0)
+    {
+      key = PartKeys[partIndex * 2];
+      value = PartValues[partIndex * 2];
+      return;
+    }
+    if (localIndex == len - 1)
+    {
+      key = PartKeys[partIndex * 2 + 1];
+      value = PartValues[partIndex * 2 + 1];
+      return;
+    }
+    Parts[partIndex].GetEntry(localIndex, out key, out value);
   }
 
   public TValue GetValue(long index)
@@ -453,22 +616,32 @@ public sealed class MultiPartDiskSegment<TKey, TValue> : IDiskSegment<TKey, TVal
     return off + position;
   }
 
+  /// <summary>
+  /// Returns the iterator a merge reads. It reads a record's key and its value apart, so
+  /// a merge does not deserialize the values that newer segments replace.
+  /// </summary>
   public ISeekableIterator<TKey, TValue> GetSeekableIterator(bool contributeToTheBlockCache)
   {
-    return GetSeekableIterator(
-        contributeToTheBlockCache,
-        IteratorDefaultValues.DiskSegmentPrefetchSize);
+    var prefetchSize = IteratorDefaultValues.DiskSegmentPrefetchSize;
+    if (prefetchSize < 2)
+      return new SeekableIterator<TKey, TValue>(this, contributeToTheBlockCache);
+    return GetSeekableIterator(contributeToTheBlockCache, prefetchSize);
   }
 
   public ISeekableIterator<TKey, TValue> GetSeekableIterator(
       bool contributeToTheBlockCache,
       int prefetchSize)
   {
-    if (prefetchSize < 2)
-      return new SeekableIterator<TKey, TValue>(this, contributeToTheBlockCache);
-
     // Create the delegate once per segment instead of once per iterator.
     var readEntries = ReadEntriesHandler ??= ReadEntries;
+    // A tree iterator reads the value of every record, so it reads them together.
+    if (prefetchSize < 2)
+      return new PrefetchingSeekableIterator<TKey, TValue>(
+          this,
+          readEntries,
+          IteratorDefaultValues.AdaptivePrefetchSize,
+          contributeToTheBlockCache,
+          isAdaptive: true);
     return new PrefetchingSeekableIterator<TKey, TValue>(
           this,
           readEntries,

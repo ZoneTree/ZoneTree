@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using ZoneTree.Collections;
 using ZoneTree.Comparers;
 using ZoneTree.Exceptions;
@@ -24,7 +25,19 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
 
   ISeekableIterator<TKey, TValue> SingleIterator;
 
+  /// <summary>
+  /// The single iterator when it reads a disk segment. The sealed type makes its
+  /// calls direct, and it reads a record with one check of its buffer.
+  /// </summary>
+  PrefetchingSeekableIterator<TKey, TValue> SingleDiskIterator;
+
   bool SingleIteratorHasCurrent;
+
+  /// <summary>
+  /// True until the single iterator yields its first record: only that record can
+  /// repeat the previous key, the one read before a refresh.
+  /// </summary>
+  bool SingleIteratorChecksPrev;
 
   readonly IsDeletedDelegate<TKey, TValue> IsDeleted;
 
@@ -128,6 +141,11 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
   {
     DoesRequireRefresh = true;
   }
+
+  /// <summary>
+  /// Makes the next read refresh the segments, as a move of the mutable segment does.
+  /// </summary>
+  internal void RequireRefresh() => DoesRequireRefresh = true;
 
   public bool Next()
   {
@@ -233,7 +251,9 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
     SingleIterator = Heap.Count == 1
         ? SeekableIterators[Heap.Min.SegmentIndex]
         : null;
+    SingleDiskIterator = SingleIterator as PrefetchingSeekableIterator<TKey, TValue>;
     SingleIteratorHasCurrent = SingleIterator != null;
+    SingleIteratorChecksPrev = true;
   }
 
   bool NextSingleIterator()
@@ -243,21 +263,32 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
     // Read the next entry only on demand, avoiding an unused prefetch at the
     // end of a limited scan.
     var iterator = SingleIterator;
+    var diskIterator = SingleDiskIterator;
     while (SingleIteratorHasCurrent)
     {
-      var key = iterator.CurrentKey;
-      var value = iterator.CurrentValue;
-      SingleIteratorHasCurrent = IsReverseIterator ? iterator.Prev() : iterator.Next();
-      if (!IncludeDeletedRecords && IsDeleted(key, value))
+      TKey key;
+      TValue value;
+      if (diskIterator != null)
       {
-        PrevKey = key;
-        HasPrev = true;
-        continue;
+        diskIterator.ReadCurrent(out key, out value);
+        SingleIteratorHasCurrent = IsReverseIterator ? diskIterator.Prev() : diskIterator.Next();
       }
-      if (HasPrev && Comparer.Compare(in key, in PrevKey) == 0)
+      else
+      {
+        key = iterator.CurrentKey;
+        value = iterator.CurrentValue;
+        SingleIteratorHasCurrent = IsReverseIterator ? iterator.Prev() : iterator.Next();
+      }
+      // A single segment holds distinct keys, so only its first record can repeat
+      // the previous key: the one a refresh sets. Other records leave it alone.
+      if (!IncludeDeletedRecords && IsDeleted(key, value))
         continue;
-      PrevKey = key;
-      HasPrev = true;
+      if (SingleIteratorChecksPrev)
+      {
+        SingleIteratorChecksPrev = false;
+        if (HasPrev && Comparer.Compare(in key, in PrevKey) == 0)
+          continue;
+      }
       CurrentKey = key;
       CurrentValue = value;
       HasCurrent = true;
@@ -267,11 +298,70 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
     return false;
   }
 
+  /// <summary>
+  /// True when the next read refreshes the segments first.
+  /// </summary>
+  internal bool RequiresRefresh => DoesRequireRefresh;
+
+  /// <summary>
+  /// Returns the run of records that <see cref="Next"/> reads next from the buffer of a
+  /// single disk segment, so a caller reads them from the arrays without a call per record:
+  /// forward, the records from <paramref name="index"/> up; in reverse, from it down.
+  /// Returns zero when the iterator reads otherwise, or needs a refresh first.
+  /// </summary>
+  /// <remarks>
+  /// The run holds the deleted records, which <see cref="Next"/> skips unless the iterator
+  /// includes them: the caller skips them. The caller then moves past the records it read
+  /// with <see cref="SkipRun(int)"/>, and calls nothing else of the iterator before it.
+  /// The run stays valid while the caller reads it and the iterator needs no refresh.
+  /// </remarks>
+  [MethodImpl(MethodImplOptions.AggressiveInlining)]
+  internal int PeekRun(out TKey[] keys, out TValue[] values, out int index)
+  {
+    var diskIterator = SingleDiskIterator;
+    // The first record after a refresh can repeat the previous key, so Next reads it.
+    if (diskIterator == null ||
+        !SingleIteratorHasCurrent ||
+        !IsHeapFilled ||
+        DoesRequireRefresh ||
+        SingleIteratorChecksPrev && HasPrev)
+    {
+      keys = null;
+      values = null;
+      index = 0;
+      return 0;
+    }
+    return diskIterator.PeekBuffer(IsReverseIterator, out keys, out values, out index);
+  }
+
+  /// <summary>
+  /// Moves past the first <paramref name="count"/> records of the run that
+  /// <see cref="PeekRun"/> returned, as <see cref="Next"/> would have read them:
+  /// the last one becomes the current record.
+  /// </summary>
+  internal void SkipRun(int count)
+  {
+    var diskIterator = SingleDiskIterator;
+    // The tree's disposal released the segments.
+    if (diskIterator == null)
+      return;
+    if (count > 1)
+      diskIterator.Skip(IsReverseIterator ? 1 - count : count - 1);
+    diskIterator.ReadCurrent(out var key, out var value);
+    SingleIteratorHasCurrent = IsReverseIterator ? diskIterator.Prev() : diskIterator.Next();
+    SingleIteratorChecksPrev = false;
+    CurrentKey = key;
+    CurrentValue = value;
+    HasCurrent = true;
+    HasSeekKey = false;
+  }
+
   void ReleaseResources()
   {
     IsHeapFilled = false;
     Heap = null;
     SingleIterator = null;
+    SingleDiskIterator = null;
     SingleIteratorHasCurrent = false;
     DetachFromDiskSegments();
     SeekableIterators = null;
@@ -323,6 +413,10 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
     Heap = new FixedSizeMinHeap<HeapEntry<TKey, TValue>>(Length + 1, HeapEntryComparer);
     if (HasCurrent)
     {
+      // The reads continue after the current key. The heap's reads keep it as the
+      // previous key, and those of a single segment do not, so it is set here.
+      PrevKey = currentKey;
+      HasPrev = true;
       SeekInternal(in currentKey, false);
     }
     else if (HasSeekKey)

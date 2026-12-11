@@ -382,6 +382,7 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
     foreach (var iterator in OpenIterators.Values)
       Release(iterator.ReleaseOnTreeDisposing);
     OpenIterators.Clear();
+    Release(SaveMetadataOnClose);
     Release(() => StopNextMutableSegment(drop: false));
     Release(MutableSegment.ReleaseResources);
     try { _diskSegment.Dispose(); }
@@ -394,6 +395,37 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
       Release(bs.ReleaseResources);
     if (error != null)
       System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
+  }
+
+  /// <summary>
+  /// Saves the metadata when it lacks the last op index or the records of the meta WAL, so
+  /// that the next load finds nothing to save. An unchanged tree writes nothing.
+  /// </summary>
+  /// <remarks>
+  /// Without it, every load after writes saves the metadata to persist the last op index
+  /// that the segment WALs hold. A crash skips this save, and the load still saves it. A
+  /// failure is logged only: the metadata and the meta WAL still describe the tree, and the
+  /// next load saves it.
+  /// </remarks>
+  void SaveMetadataOnClose()
+  {
+    // A dropped tree has no metadata.
+    if (MetaWal.IsDisposed)
+      return;
+    // No next mutable segment is recorded after the save.
+    lock (SegmentLock)
+      IsNextMutableSegmentStopped = true;
+    if (MetaWal.IsMetadataComplete &&
+        MutableSegment.OpIndexProvider.LastId <= ZoneTreeMeta.MaximumOpIndex)
+      return;
+    try
+    {
+      SaveMetadata();
+    }
+    catch (Exception e)
+    {
+      Logger.LogError("Saving the metadata on close failed. The next load saves it.", e);
+    }
   }
 
   public void Drop()

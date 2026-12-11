@@ -348,24 +348,22 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
         return MergeResult.FAILURE;
       }
       var currentTo = currentFrom + selectedBottomSegmentIds.Length - 1;
+      // Each meta WAL record is synced on its own. The new segment takes the place of the oldest
+      // segment it merged in one record, so no crash leaves both with the parts it reused. The
+      // others leave oldest first, so a crash between the records leaves the newest of them in
+      // front of the new segment: the first record of a key in them is its newest in every
+      // merged segment, which the new segment holds, or dropped with the older records as
+      // deleted. No deleted or replaced record reappears.
+      MetaWal.ReplaceBottomSegment(newDiskSegment.SegmentId, currentTo);
+      for (var i = currentTo - 1; i >= currentFrom; --i)
+        MetaWal.DeleteBottomSegment(bottomSegments[i].SegmentId);
       var queue = new Queue<IDiskSegment<TKey, TValue>>();
       for (var i = 0; i < bottomSegmentsLength; ++i)
       {
-        if (i > currentFrom && i <= currentTo)
-        {
-          MetaWal.DeleteBottomSegment(bottomSegments[i].SegmentId);
-          continue;
-        }
         if (i == currentFrom)
-        {
-          MetaWal.InsertBottomSegment(newDiskSegment.SegmentId, i);
-          MetaWal.DeleteBottomSegment(bottomSegments[i].SegmentId);
           queue.Enqueue(newDiskSegment);
-        }
-        else
-        {
+        else if (i < currentFrom || i > currentTo)
           queue.Enqueue(bottomSegments[i]);
-        }
       }
       var newQueue = new CopyOnWriteQueue<IDiskSegment<TKey, TValue>>(queue);
       BottomSegmentQueue = newQueue;

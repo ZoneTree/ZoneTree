@@ -565,4 +565,47 @@ public sealed class SharedWriteAheadLogTests
       }
     }
   }
+
+  [Test]
+  public void RecoveredRecordsKeepTheirBytesAndOrder()
+  {
+    var files = new PowerLossFileStreamProvider();
+    var options = Options(WriteAheadLogMode.Shared);
+    options.SharedModeOptions.MaximumChunkSize = 1L << 30;
+    // Small bodies share recovery blocks, large ones get their own arrays, and the
+    // records of a channel span several blocks of its record list.
+    static byte[] Value(int key) => Enumerable.Range(0, key % 97 == 0 ? 70_000 + key : key % 13)
+        .Select(i => (byte)(key + i)).ToArray();
+    const int count = 9000;
+    using (var wal = Provider(files).GetOrCreateWal(1, "seg", options, new Int32Serializer(), new BytesSerializer()))
+    {
+      // The op indexes descend, so a read sorted by them reverses the journal order.
+      for (var key = 0; key < count; ++key)
+        wal.Append(key, Value(key), count - key);
+    }
+    using (var wal = Provider(files).GetOrCreateWal(1, "seg", options, new Int32Serializer(), new BytesSerializer()))
+    {
+      var read = wal.ReadLogEntries(true, true, false);
+      Assert.That(read.Keys, Is.EqualTo(Enumerable.Range(0, count)));
+      for (var key = 0; key < count; ++key)
+        Assert.That(read.Values[key], Is.EqualTo(Value(key)), $"key {key}");
+    }
+    using (var wal = Provider(files).GetOrCreateWal(1, "seg", options, new Int32Serializer(), new BytesSerializer()))
+    {
+      var read = wal.ReadLogEntries(true, true, true);
+      Assert.That(read.Keys, Is.EqualTo(Enumerable.Range(0, count).Reverse()));
+      Assert.That(read.Values[0], Is.EqualTo(Value(count - 1)));
+    }
+  }
+
+  [Test]
+  public void RecordListEnumeratesEveryBlockInOrder()
+  {
+    var list = new SharedWalRecordList();
+    Assert.That(list, Is.Empty);
+    for (var i = 0; i < 20_000; ++i)
+      list.Add(new SharedWalRecord(SharedWalRecordKind.Data, i + 1, 1, i, default, default));
+    Assert.That(list.Count, Is.EqualTo(20_000));
+    Assert.That(list.Select(record => record.Sequence), Is.EqualTo(Enumerable.Range(1, 20_000).Select(i => (long)i)));
+  }
 }

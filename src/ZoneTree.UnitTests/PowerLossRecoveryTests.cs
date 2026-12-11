@@ -48,6 +48,13 @@ public sealed class PowerLossRecoveryTests
         });
   }
 
+  /// <summary>
+  /// Reads the metadata file and the meta WAL. A clean close saves the metadata and empties
+  /// the meta WAL, so a test that models a crash reads them before the tree closes.
+  /// </summary>
+  static (byte[] MetaFile, byte[] MetaWal) ReadMetadataFiles(IFileStreamProvider provider)
+      => (provider.ReadAllBytes(MetaFilePath), provider.ReadAllBytes(MetaWalPath));
+
   static void Overwrite(IFileStreamProvider provider, string path, byte[] bytes)
   {
     using var stream = provider.CreateFileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
@@ -167,6 +174,7 @@ public sealed class PowerLossRecoveryTests
   {
     var provider = new InMemoryFileStreamProvider();
     byte[] metaWalBeforeSave;
+    (byte[] MetaFile, byte[] MetaWal) crashed;
     using (var tree = Factory(provider, WriteAheadLogMode.Private).OpenOrCreate())
     {
       UpsertKeys(tree, 0, 100);
@@ -175,10 +183,13 @@ public sealed class PowerLossRecoveryTests
       tree.Maintenance.SaveMetadata();
       UpsertKeys(tree, 100, 200);
       tree.Maintenance.MoveMutableSegmentForward();
+      crashed = ReadMetadataFiles(provider);
     }
     // A sector mix: the new records are at the start of the file, the old ones follow.
-    var newRecords = provider.ReadAllBytes(MetaWalPath);
+    var newRecords = crashed.MetaWal;
     Assert.That(metaWalBeforeSave.Length, Is.GreaterThan(0));
+    Assert.That(newRecords.Length, Is.GreaterThan(0));
+    Overwrite(provider, MetaFilePath, crashed.MetaFile);
     Overwrite(provider, MetaWalPath, newRecords.Concat(metaWalBeforeSave).ToArray());
 
     using var reopened = Factory(provider, WriteAheadLogMode.Private).Open();
@@ -192,13 +203,16 @@ public sealed class PowerLossRecoveryTests
   public void TornMetaWalTailKeepsTreeOpenable(int zeroFilledLength)
   {
     var provider = new InMemoryFileStreamProvider();
+    (byte[] MetaFile, byte[] MetaWal) crashed;
     using (var tree = Factory(provider, WriteAheadLogMode.Private).OpenOrCreate())
     {
       UpsertKeys(tree, 0, 100);
       tree.Maintenance.MoveMutableSegmentForward();
+      crashed = ReadMetadataFiles(provider);
     }
-    var metaWal = provider.ReadAllBytes(MetaWalPath);
-    Overwrite(provider, MetaWalPath, metaWal.Concat(new byte[zeroFilledLength]).ToArray());
+    Assert.That(crashed.MetaWal.Length, Is.GreaterThan(0));
+    Overwrite(provider, MetaFilePath, crashed.MetaFile);
+    Overwrite(provider, MetaWalPath, crashed.MetaWal.Concat(new byte[zeroFilledLength]).ToArray());
 
     using var reopened = Factory(provider, WriteAheadLogMode.Private).Open();
     Assert.That(MissingKeys(reopened, 100), Is.Empty);
@@ -209,14 +223,17 @@ public sealed class PowerLossRecoveryTests
   public void CorruptedMetaWalRecordFollowedByValidRecordIsReported()
   {
     var provider = new InMemoryFileStreamProvider();
+    (byte[] MetaFile, byte[] MetaWal) crashed;
     using (var tree = Factory(provider, WriteAheadLogMode.Private).OpenOrCreate())
     {
       UpsertKeys(tree, 0, 100);
       tree.Maintenance.MoveMutableSegmentForward();
+      crashed = ReadMetadataFiles(provider);
     }
-    var metaWal = provider.ReadAllBytes(MetaWalPath);
+    var metaWal = crashed.MetaWal;
     Assert.That(metaWal.Length, Is.GreaterThanOrEqualTo(2 * MetaWalRecordSize));
     metaWal[8] ^= 0x40;
+    Overwrite(provider, MetaFilePath, crashed.MetaFile);
     Overwrite(provider, MetaWalPath, metaWal);
 
     Assert.Throws<ZoneTreeMetaCorruptionException>(() => Factory(provider, WriteAheadLogMode.Private).Open());
@@ -227,6 +244,7 @@ public sealed class PowerLossRecoveryTests
   {
     var provider = new InMemoryFileStreamProvider();
     byte[] olderMetaFile;
+    byte[] metaWal;
     using (var tree = Factory(provider, WriteAheadLogMode.Private).OpenOrCreate())
     {
       UpsertKeys(tree, 0, 100);
@@ -234,9 +252,11 @@ public sealed class PowerLossRecoveryTests
       tree.Maintenance.SaveMetadata();
       UpsertKeys(tree, 100, 200);
       tree.Maintenance.MoveMutableSegmentForward();
+      metaWal = provider.ReadAllBytes(MetaWalPath);
     }
     // The rename of the newer meta file is lost, or an older copy is restored.
     Overwrite(provider, MetaFilePath, olderMetaFile);
+    Overwrite(provider, MetaWalPath, metaWal);
 
     Assert.Throws<ZoneTreeMetaCorruptionException>(() => Factory(provider, WriteAheadLogMode.Private).Open());
   }

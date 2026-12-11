@@ -125,6 +125,7 @@ public sealed class ZoneTreeLoader<TKey, TValue>
           break;
         case MetaWalOperation.EnqueueBottomSegment:
           bottomSegments.Insert(0, segmentId);
+          ZoneTreeMeta.DiskSegment = 0;
           break;
         case MetaWalOperation.DequeueBottomSegment:
           if (bottomSegments.Count == 0 ||
@@ -132,8 +133,10 @@ public sealed class ZoneTreeLoader<TKey, TValue>
             throw new WriteAheadLogCorruptionException(segmentId, null);
           bottomSegments.RemoveAt(bottomSegments.Count - 1);
           break;
-        case MetaWalOperation.InsertBottomSegment:
-          bottomSegments.Insert(record.Index, segmentId);
+        case MetaWalOperation.ReplaceBottomSegment:
+          if (record.Index < 0 || record.Index >= bottomSegments.Count)
+            throw new WriteAheadLogCorruptionException(segmentId, null);
+          bottomSegments[record.Index] = segmentId;
           break;
         case MetaWalOperation.DeleteBottomSegment:
           bottomSegments.Remove(segmentId);
@@ -210,7 +213,8 @@ public sealed class ZoneTreeLoader<TKey, TValue>
     // Operation indexes are compared per key by consumers such as replication.
     // Persist the producer high-water mark before loaded segment WALs can be
     // removed or compacted, so a later write for the same key cannot restart
-    // with a lower operation index.
+    // with a lower operation index. A clean close saves it, so only a load
+    // after a crash finds a higher one in the segment WALs.
     ZoneTreeMeta.MaximumOpIndex = maximumOpIndex;
     using var metaWal = new ZoneTreeMetaWal<TKey, TValue>(Options, false);
     metaWal.SaveMetadata(
@@ -291,8 +295,37 @@ public sealed class ZoneTreeLoader<TKey, TValue>
     BottomSegments = segments.Select(x => map[x]).ToArray();
   }
 
+  /// <summary>
+  /// The highest segment id in the names of the files of the data directory. A crash can leave the
+  /// files of a segment that no metadata refers to, such as the output of an unfinished merge; a new
+  /// segment with its id would write into them.
+  /// </summary>
+  long ReadMaximumSegmentIdOfFiles()
+  {
+    var deviceManager = Options.RandomAccessDeviceManager;
+    var directory = Path.GetDirectoryName(deviceManager.GetFilePath(0, ".json"));
+    var files = deviceManager.FileStreamProvider;
+    if (string.IsNullOrEmpty(directory) || !files.DirectoryExists(directory))
+      return 0;
+    long maximumId = 0;
+    foreach (var path in files.GetFiles(directory))
+    {
+      var name = Path.GetFileName(path);
+      var digits = 0;
+      while (digits < name.Length && name[digits] >= '0' && name[digits] <= '9')
+        ++digits;
+      if (digits == 0 || digits == name.Length || name[digits] != '.')
+        continue;
+      if (long.TryParse(name.AsSpan(0, digits), System.Globalization.NumberStyles.None,
+          System.Globalization.CultureInfo.InvariantCulture, out var id))
+        maximumId = Math.Max(maximumId, id);
+    }
+    return maximumId;
+  }
+
   void SetMaximumId()
   {
+    SetMaximumSegmentId(ReadMaximumSegmentIdOfFiles());
     SetMaximumSegmentId(ZoneTreeMeta.MutableSegment);
     SetMaximumSegmentId(ZoneTreeMeta.DiskSegment);
     SetMaximumSegmentId(MultiPartDiskSegment<TKey, TValue>
@@ -300,12 +333,15 @@ public sealed class ZoneTreeLoader<TKey, TValue>
     var ros = ZoneTreeMeta.ReadOnlySegments;
     var maximumId = ros.Count > 0 ? ros[0] : 0;
     SetMaximumSegmentId(maximumId);
-    var bs = ZoneTreeMeta.BottomSegments;
-    maximumId = bs.Count > 0 ? bs.Max() : 0;
-    SetMaximumSegmentId(maximumId);
-    if (maximumId > 0)
+    // Merges of the disk segment and of the bottom segments, and ingested segments, take ids at the
+    // same time, so the parts of an older bottom segment can have higher ids than a newer one:
+    // every bottom segment's parts are read.
+    foreach (var bottomSegmentId in ZoneTreeMeta.BottomSegments)
+    {
+      SetMaximumSegmentId(bottomSegmentId);
       SetMaximumSegmentId(MultiPartDiskSegment<TKey, TValue>
-          .ReadMaximumSegmentId(maximumId, Options.RandomAccessDeviceManager));
+          .ReadMaximumSegmentId(bottomSegmentId, Options.RandomAccessDeviceManager));
+    }
   }
 
   /// <summary>

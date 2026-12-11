@@ -107,6 +107,14 @@ public sealed class ZoneTreeOptions<TKey, TValue>
   public IRefComparer<TKey> Comparer { get; set; }
 
   /// <summary>
+  /// The optional key prefix provider, whose prefixes must agree with
+  /// <see cref="Comparer"/>. When it is set, disk segments keep the prefixes of their
+  /// keys in memory and search them before comparing full keys, which makes point
+  /// reads and seeks faster for keys that are costly to read and compare.
+  /// </summary>
+  public IKeyPrefixProvider<TKey> KeyPrefixProvider { get; set; }
+
+  /// <summary>
   /// The key hasher. Keys considered equal by <see cref="Comparer"/> must
   /// produce the same hash code. Required when
   /// <see cref="MutableSegmentBloomFilterBitsPerItem"/> is greater than zero, and for

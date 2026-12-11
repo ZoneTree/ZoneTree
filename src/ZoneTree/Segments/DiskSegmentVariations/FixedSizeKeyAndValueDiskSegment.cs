@@ -196,23 +196,18 @@ public sealed class FixedSizeKeyAndValueDiskSegment<TKey, TValue> : DiskSegment<
           itemSize * startIndex,
           itemSize * count,
           pin1);
-      MaterializedEntryCache<TKey, TValue> cache = null;
-
-      if (count > 1)
+      var cache = MaterializedEntryCache<TKey, TValue>.GetForRead(
+          pin1,
+          MaterializedEntryCacheSize, itemSize, count);
+      if (cache != null && cache.TryCopy(
+          startIndex,
+          count,
+          keys,
+          values,
+          destinationIndex))
       {
-        cache = MaterializedEntryCache<TKey, TValue>.GetOrCreate(
-            pin1,
-            MaterializedEntryCacheSize, itemSize);
-        if (cache != null && cache.TryCopy(
-            startIndex,
-            count,
-            keys,
-            values,
-            destinationIndex))
-        {
-          blockPin?.SetDevice1(pin1.Device);
-          return count;
-        }
+        blockPin?.SetDevice1(pin1.Device);
+        return count;
       }
 
       for (var i = 0; i < count; ++i)

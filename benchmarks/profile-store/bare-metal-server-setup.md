@@ -68,9 +68,9 @@ dotnet build src/ProfileStore.Benchmark.csproj -c Release
 ## Fix RocksDB libdl Lookup
 
 ```bash
-mkdir -p src/bin/Release/net10.0/runtimes/linux-x64/native
+mkdir -p src/bin/Release/net11.0/runtimes/linux-x64/native
 
-ln -sf /lib/x86_64-linux-gnu/libdl.so.2 src/bin/Release/net10.0/runtimes/linux-x64/native/libdl.so
+ln -sf /lib/x86_64-linux-gnu/libdl.so.2 src/bin/Release/net11.0/runtimes/linux-x64/native/libdl.so
 ```
 
 If `/lib/x86_64-linux-gnu/libdl.so.2` does not exist, find the installed

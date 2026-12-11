@@ -158,10 +158,12 @@ internal sealed class ConflictIndex<TKey>
     var found = range.HasLow ?
         iterator.SeekToFirstGreaterOrEqualElement(in range.Low) :
         iterator.SeekBegin();
+    // The keys are distinct, so an exclusive low bound skips one.
+    if (found && range.IsLowExclusive && Comparer.Compare(iterator.CurrentKey, in range.Low) == 0)
+      found = iterator.Next();
     for (; found; found = iterator.Next())
     {
-      var key = iterator.CurrentKey;
-      if (range.HasHigh && Comparer.Compare(in key, in range.High) > 0)
+      if (IsAboveRange(iterator.CurrentKey, in range))
         return false;
       if (iterator.CurrentValue > timestamp)
         return true;
@@ -172,8 +174,19 @@ internal sealed class ConflictIndex<TKey>
   bool HasKeyInRange(TKey[] keys, in KeyRange<TKey> range)
   {
     var position = range.HasLow ? LowerBound(keys, in range.Low) : 0;
-    return position < keys.Length &&
-        (!range.HasHigh || Comparer.Compare(in keys[position], in range.High) <= 0);
+    // The keys of a commit are distinct, so an exclusive low bound skips one.
+    if (range.IsLowExclusive && position < keys.Length &&
+        Comparer.Compare(in keys[position], in range.Low) == 0)
+      ++position;
+    return position < keys.Length && !IsAboveRange(in keys[position], in range);
+  }
+
+  bool IsAboveRange(in TKey key, in KeyRange<TKey> range)
+  {
+    if (!range.HasHigh)
+      return false;
+    var order = Comparer.Compare(in key, in range.High);
+    return order > 0 || order == 0 && range.IsHighExclusive;
   }
 
   int LowerBound(TKey[] keys, in TKey key)
@@ -208,8 +221,8 @@ internal sealed class ConflictIndex<TKey>
     var previous = generation.RecentBatch;
     if (previous != null && previous.Timestamp > Volatile.Read(ref prunedHorizon))
     {
-      // Keep the old batch published until every key is in the tree. A failed
-      // comparison leaves it available, and a concurrent lookup cannot lose it.
+      // Keep the old batch published until every key is in the tree, so a concurrent
+      // lookup cannot lose it.
       foreach (var key in previous.Keys)
         generation.Keys.Upsert(in key, in previous.Timestamp, out _);
     }
@@ -246,29 +259,19 @@ internal sealed class ConflictIndex<TKey>
 
   void MergeGenerations()
   {
-    try
+    while (true)
     {
-      while (true)
-      {
-        Generation[] run;
-        lock (SyncRoot)
-        {
-          run = SelectGenerationsToMerge(Generations);
-          if (run == null)
-          {
-            isMerging = false;
-            return;
-          }
-        }
-        ReplaceGenerations(run, Merge(run));
-      }
-    }
-    catch (Exception)
-    {
-      // The comparer failed. The generations are as they were, so lookups stay
-      // correct and only slower. The next generation starts another merge.
+      Generation[] run;
       lock (SyncRoot)
-        isMerging = false;
+      {
+        run = SelectGenerationsToMerge(Generations);
+        if (run == null)
+        {
+          isMerging = false;
+          return;
+        }
+      }
+      ReplaceGenerations(run, Merge(run));
     }
   }
 

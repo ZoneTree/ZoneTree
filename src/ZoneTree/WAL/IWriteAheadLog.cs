@@ -24,6 +24,25 @@ public interface IWriteAheadLog<TKey, TValue> : IDisposable
   void Append(in TKey key, in TValue value, long opIndex);
 
   /// <summary>
+  /// Appends several writes in order, as consecutive <see cref="Append"/> calls would.
+  /// </summary>
+  /// <remarks>
+  /// A log can append them at a lower cost per write than single appends, such as
+  /// under one lock acquisition. A crash keeps a prefix of them, as it would of
+  /// single appends.
+  /// </remarks>
+  /// <param name="keys">The keys of the records.</param>
+  /// <param name="values">The values of the records, one for each key.</param>
+  /// <param name="opIndexes">The operation indexes of the records, one for each key.</param>
+  void AppendBatch(ReadOnlySpan<TKey> keys, ReadOnlySpan<TValue> values, ReadOnlySpan<long> opIndexes)
+  {
+    if (keys.Length != values.Length || keys.Length != opIndexes.Length)
+      throw new ArgumentException("The keys, values and operation indexes differ in length.");
+    for (var i = 0; i < keys.Length; ++i)
+      Append(in keys[i], in values[i], opIndexes[i]);
+  }
+
+  /// <summary>
   /// Syncs the records appended before this call to the disk.
   /// </summary>
   /// <remarks>

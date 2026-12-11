@@ -11,6 +11,7 @@ public sealed unsafe partial class CompressedFileStream
 {
   void WriteCheckpoint(long mainLength, long contentLength)
   {
+    BeforeCheckpoint?.Invoke();
     if (CheckpointOffset == 0)
     {
       WriteTailHeader(TailBlock.BlockIndex, TailBlock.Length);
