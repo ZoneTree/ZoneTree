@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using ZoneTree.Comparers;
 using ZoneTree.Exceptions;
 using ZoneTree.Options;
 using ZoneTree.Segments.Block;
@@ -153,6 +154,51 @@ public sealed partial class VariableSizeDiskSegment<TKey, TValue> : DiskSegment<
 
   protected unsafe override long SearchKeys(in TKey key, long lower, long upper)
       => SearchVariableSizeKeys(in key, lower, upper, DataHeaderDevice, sizeof(EntryHead));
+
+  protected unsafe override void ReadKeyPrefixes(long start, int count, Span<KeyPrefix> destination)
+  {
+    var provider = KeyPrefixProvider;
+    var readStripe = BeginRead();
+    try
+    {
+      // The heads of a chunk of keys are adjacent; the keys skip the cache.
+      var headSize = sizeof(EntryHead);
+      var heads = DataHeaderDevice.GetBytes(start * headSize, count * headSize);
+      for (var i = 0; i < count; ++i)
+      {
+        var head = BinarySerializerHelper.FromByteArray<KeyHead>(heads, i * headSize);
+        var key = KeySerializer.Deserialize(DataDevice.GetBytes(head.KeyOffset, head.KeyLength));
+        destination[i] = provider.GetPrefix(in key);
+      }
+    }
+    finally
+    {
+      EndRead(readStripe);
+    }
+  }
+
+  protected unsafe override void ReadEntry(long index, out TKey key, out TValue value)
+  {
+    var readStripe = BeginRead();
+    try
+    {
+      var head = BinarySerializerHelper.FromByteArray<EntryHead>(
+          DataHeaderDevice.GetBytes(index * sizeof(EntryHead), sizeof(EntryHead)));
+      if (head.ValueOffset == head.KeyOffset + head.KeyLength)
+      {
+        var entryBytes = DataDevice.GetBytes(head.KeyOffset, head.KeyLength + head.ValueLength);
+        key = KeySerializer.Deserialize(entryBytes.Slice(0, head.KeyLength));
+        value = ValueSerializer.Deserialize(entryBytes.Slice(head.KeyLength, head.ValueLength));
+        return;
+      }
+      key = KeySerializer.Deserialize(DataDevice.GetBytes(head.KeyOffset, head.KeyLength));
+      value = ValueSerializer.Deserialize(DataDevice.GetBytes(head.ValueOffset, head.ValueLength));
+    }
+    finally
+    {
+      EndRead(readStripe);
+    }
+  }
 
   protected unsafe override TKey ReadKey(long index, BlockPin blockPin)
   {
