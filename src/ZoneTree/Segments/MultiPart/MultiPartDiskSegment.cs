@@ -38,6 +38,12 @@ public sealed class MultiPartDiskSegment<TKey, TValue> : IDiskSegment<TKey, TVal
 
   HashSet<long> PendingDropExcludedPartIds;
 
+  /// <summary>
+  /// The parts that a deferred drop keeps, leased until the drop completes, or null. Guarded by
+  /// <see cref="DropLock"/>.
+  /// </summary>
+  List<IDiskSegment<TKey, TValue>> LeasedExcludedParts;
+
   readonly IReadOnlyList<IDiskSegment<TKey, TValue>> Parts;
 
   readonly TKey[] PartKeys;
@@ -276,7 +282,8 @@ public sealed class MultiPartDiskSegment<TKey, TValue> : IDiskSegment<TKey, TVal
   {
     lock (DropLock)
     {
-      if (!HasPendingDropPlan)
+      var isFirstRequest = !HasPendingDropPlan;
+      if (isFirstRequest)
       {
         HasPendingDropPlan = true;
         PendingDropExcludedPartIds = excludedPartIds is null
@@ -286,7 +293,53 @@ public sealed class MultiPartDiskSegment<TKey, TValue> : IDiskSegment<TKey, TVal
 
       if (IteratorLeaseState.RequestRetirement())
         CompleteDrop(PendingDropExcludedPartIds, reportFailure: false);
+      else if (isFirstRequest)
+        LeaseExcludedParts();
     }
+  }
+
+  /// <summary>
+  /// Leases the parts that a drop waiting for this segment's iterators keeps, until the drop completes.
+  /// </summary>
+  /// <remarks>
+  /// <para>
+  /// A merge that replaces this segment reuses some of its parts, so the drop keeps them. The new
+  /// segment drops a reused part once a later merge rewrites it, while the iterators of this segment,
+  /// which the drop waits for, can still read it: the lease makes that drop wait for them too.
+  /// </para>
+  /// <para>
+  /// Called under the drop lock, which the last iterator takes to complete the drop. A merge requests
+  /// the drop under the merger lock under which it published the new segment, so the parts belong to
+  /// a segment no merge replaced yet, and their drops are not requested.
+  /// </para>
+  /// </remarks>
+  void LeaseExcludedParts()
+  {
+    var excludedPartIds = PendingDropExcludedPartIds;
+    if (excludedPartIds == null || excludedPartIds.Count == 0)
+      return;
+    var leased = new List<IDiskSegment<TKey, TValue>>();
+    try
+    {
+      var len = Parts.Count;
+      for (var i = 0; i < len; ++i)
+      {
+        var part = Parts[i];
+        if (!excludedPartIds.Contains(part.SegmentId))
+          continue;
+        part.AttachIterator();
+        leased.Add(part);
+        // The drop that waits for the lease reports its failure.
+        part.DropFailureReporter ??= DropFailureReporter;
+      }
+    }
+    catch
+    {
+      foreach (var part in leased)
+        part.DetachIterator();
+      throw;
+    }
+    LeasedExcludedParts = leased;
   }
 
   void CompleteDrop(
@@ -315,6 +368,21 @@ public sealed class MultiPartDiskSegment<TKey, TValue> : IDiskSegment<TKey, TVal
         throw;
       DropFailureReporter?.Invoke(this, e);
     }
+    finally
+    {
+      // No iterator of this segment remains, even if the drop failed.
+      ReleaseExcludedParts();
+    }
+  }
+
+  void ReleaseExcludedParts()
+  {
+    var leased = LeasedExcludedParts;
+    if (leased == null)
+      return;
+    LeasedExcludedParts = null;
+    foreach (var part in leased)
+      part.DetachIterator();
   }
 
   void DropMeta()

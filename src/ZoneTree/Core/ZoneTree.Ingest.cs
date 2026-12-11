@@ -26,6 +26,14 @@ public sealed partial class ZoneTree<TKey, TValue>
 
 
   /// <summary>
+  /// True if the current thread merges into the disk segment: a merge of read-only segments or an
+  /// ingest holds the long merger lock, such as while it raises a disk segment event. The lock is
+  /// reentrant, so an ingest merge on this thread would merge the disk segment that the outer merge
+  /// replaces, and the outer merge would publish its segment over the ingested one.
+  /// </summary>
+  internal bool IsMergingOnCurrentThread => LongMergerLock.IsHeldByCurrentThread;
+
+  /// <summary>
   /// Creates an ingest segment and adds it to the segments that reads visit, before all others.
   /// </summary>
   internal IngestSegment<TKey, TValue> AddIngestSegment()
@@ -128,8 +136,9 @@ public sealed partial class ZoneTree<TKey, TValue>
   /// Merges sorted, distinct records into the disk segment through the merge of read-only segments,
   /// as its newest segment: the parts of the disk segment that the records do not overlap are reused,
   /// and the records after the last stored key are written as parts on several threads. The new
-  /// segment's files and the directory are synced. Takes the long merger lock, so the merge waits for
-  /// a running merge of the disk segment and a later one waits for <see cref="ReleaseIngestMerge"/>.
+  /// segment's files and the directory are synced, and its creation is raised. Takes the long merger
+  /// lock, so the merge waits for a running merge of the disk segment and a later one waits for
+  /// <see cref="ReleaseIngestMerge"/>.
   /// </summary>
   /// <remarks>
   /// The merge filter sees the records as versions of an active transaction, so it keeps them, and
@@ -185,13 +194,17 @@ public sealed partial class ZoneTree<TKey, TValue>
       {
         // Like a merge output: the file names must survive before metadata refers to them.
         Options.RandomAccessDeviceManager.SyncDirectory();
+        newDiskSegment.DropFailureReporter = ReportDropFailure;
+        // Before the segment is published, as a merge raises it. The commit has not begun, so a
+        // handler runs outside the commit locks; a commit that fails, such as by a conflict, drops
+        // the segment without activating it.
+        OnDiskSegmentCreated?.Invoke(this, newDiskSegment, false);
       }
       catch
       {
         DropUnattachedIngestMerge(merge);
         throw;
       }
-      newDiskSegment.DropFailureReporter = ReportDropFailure;
       return merge;
     }
     catch
@@ -219,12 +232,30 @@ public sealed partial class ZoneTree<TKey, TValue>
     var maximumPartLength = Options.DiskSegmentOptions.MaximumRecordCount;
     if (count < 2L * (minimumPartLength + 1))
       return false;
-    var partCount = (int)Math.Max(
-        Math.Min(Environment.ProcessorCount, count / (minimumPartLength + 1)),
-        (count + (long)maximumPartLength - 1) / maximumPartLength);
-    var bounds = new int[partCount + 1];
-    for (var i = 0; i <= partCount; ++i)
-      bounds[i] = start + (int)((long)count * i / partCount);
+    // The most parts that each hold more than MinimumRecordCount records, and the fewest that each
+    // hold at most MaximumRecordCount.
+    var mostPartCount = count / (minimumPartLength + 1);
+    var fewestPartCount = (int)((count + (long)maximumPartLength - 1) / maximumPartLength);
+    int partCount;
+    int[] bounds;
+    if (fewestPartCount <= mostPartCount)
+    {
+      // Parts of equal length, one per processor where the lengths allow it.
+      partCount = Math.Clamp(Environment.ProcessorCount, fewestPartCount, mostPartCount);
+      bounds = new int[partCount + 1];
+      for (var i = 0; i <= partCount; ++i)
+        bounds[i] = start + (int)((long)count * i / partCount);
+    }
+    else
+    {
+      // A maximum less than about twice the minimum can leave no equal length in between, and
+      // equal parts of MaximumRecordCount records or fewer would hold too few to reuse. Then the
+      // parts hold MaximumRecordCount records, except the last, which holds the rest.
+      partCount = fewestPartCount;
+      bounds = new int[partCount + 1];
+      for (var i = 0; i <= partCount; ++i)
+        bounds[i] = start + (int)Math.Min(count, (long)maximumPartLength * i);
+    }
     var keys = run.Keys;
     var values = run.Values;
     var parts = new IDiskSegment<TKey, TValue>[partCount];
@@ -324,28 +355,48 @@ public sealed partial class ZoneTree<TKey, TValue>
   /// the reads after the swap, so a reader finds the records in one or the other. Readers and
   /// iterators that hold the old disk segment keep reading it until they let it go, as after a merge.
   /// </summary>
+  /// <remarks>
+  /// Called under the commit lock, after the commit took its timestamp, so it raises no event: a
+  /// handler that committed a transaction here would publish a later timestamp before this commit,
+  /// and one that waited for a commit on another thread would wait forever. The release raises them.
+  /// </remarks>
   internal void AttachIngestMerge(IngestMerge merge, IngestSegment<TKey, TValue> ingestSegment)
   {
     merge.IsAttaching = true;
-    OnDiskSegmentCreated?.Invoke(this, merge.NewDiskSegment, false);
     lock (ShortMergerLock)
       PublishMergedDiskSegment(merge.NewDiskSegment, merge.OldDiskSegment, merge.AppendedPartIds);
     merge.IsAttached = true;
     RemoveIngestSegment(ingestSegment);
-    OnDiskSegmentActivated?.Invoke(this, merge.NewDiskSegment, false);
   }
 
   /// <summary>
-  /// Ends an ingest merge: drops its segment unless the attach began, and releases the long merger
-  /// lock. Called on the thread that prepared it.
+  /// Ends an ingest merge: raises the activation of an attached segment, drops the segment unless the
+  /// attach began, and releases the long merger lock. Called on the thread that prepared it, after
+  /// the commit released the commit locks.
   /// </summary>
+  /// <remarks>
+  /// The activation is raised under the long merger lock, as a merge raises it, so the segment is
+  /// still the disk segment or the newest bottom segment. The commit ended by then, so a handler that
+  /// fails is logged: the caller learns the commit's outcome.
+  /// </remarks>
   internal void ReleaseIngestMerge(IngestMerge merge)
   {
     if (!merge.HoldsMergerLock)
       return;
     try
     {
-      if (!merge.IsAttaching)
+      if (merge.IsAttached)
+      {
+        try
+        {
+          OnDiskSegmentActivated?.Invoke(this, merge.NewDiskSegment, false);
+        }
+        catch (Exception e)
+        {
+          Logger.LogError("A handler of the activation of an ingested disk segment failed.", e);
+        }
+      }
+      else if (!merge.IsAttaching)
         DropUnattachedIngestMerge(merge);
     }
     finally

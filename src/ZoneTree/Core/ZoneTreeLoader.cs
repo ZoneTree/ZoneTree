@@ -125,6 +125,7 @@ public sealed class ZoneTreeLoader<TKey, TValue>
           break;
         case MetaWalOperation.EnqueueBottomSegment:
           bottomSegments.Insert(0, segmentId);
+          ZoneTreeMeta.DiskSegment = 0;
           break;
         case MetaWalOperation.DequeueBottomSegment:
           if (bottomSegments.Count == 0 ||
@@ -132,8 +133,10 @@ public sealed class ZoneTreeLoader<TKey, TValue>
             throw new WriteAheadLogCorruptionException(segmentId, null);
           bottomSegments.RemoveAt(bottomSegments.Count - 1);
           break;
-        case MetaWalOperation.InsertBottomSegment:
-          bottomSegments.Insert(record.Index, segmentId);
+        case MetaWalOperation.ReplaceBottomSegment:
+          if (record.Index < 0 || record.Index >= bottomSegments.Count)
+            throw new WriteAheadLogCorruptionException(segmentId, null);
+          bottomSegments[record.Index] = segmentId;
           break;
         case MetaWalOperation.DeleteBottomSegment:
           bottomSegments.Remove(segmentId);

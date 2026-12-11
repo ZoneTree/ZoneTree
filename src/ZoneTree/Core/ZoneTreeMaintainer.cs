@@ -94,7 +94,7 @@ public sealed class ZoneTreeMaintainer<TKey, TValue> : IMaintainer, IDisposable
   void AttachEvents()
   {
     Maintenance.OnMutableSegmentMovedForward += OnMutableSegmentMovedForward;
-    Maintenance.OnDiskSegmentCreated += OnDiskSegmentCreated;
+    Maintenance.OnDiskSegmentActivated += OnDiskSegmentActivated;
     Maintenance.OnMergeOperationEnded += OnMergeOperationEnded;
     Maintenance.OnZoneTreeIsDisposing += OnZoneTreeIsDisposing;
     Maintenance.OnBottomSegmentsMergeOperationEnded += OnBottomSegmentsMergeOperationEnded;
@@ -145,6 +145,7 @@ public sealed class ZoneTreeMaintainer<TKey, TValue> : IMaintainer, IDisposable
         Trace("CANCELLED_BY_USER");
         break;
       case MergeResult.SUCCESS:
+        // The activation of the merged segment applied the bottom segments policy.
         Trace("MERGE SUCCESS");
         if (RestartMerge)
         {
@@ -152,7 +153,6 @@ public sealed class ZoneTreeMaintainer<TKey, TValue> : IMaintainer, IDisposable
           RestartMerge = false;
           StartMerge();
         }
-        StartBottomSegmentsMergeByPolicy();
         break;
       case MergeResult.FAILURE:
         Trace("MERGE FAILURE");
@@ -161,11 +161,19 @@ public sealed class ZoneTreeMaintainer<TKey, TValue> : IMaintainer, IDisposable
     MergerThreads.Remove(Environment.CurrentManagedThreadId, out _);
   }
 
-  void OnDiskSegmentCreated(
+  /// <summary>
+  /// A merge of the read-only segments or an ingest replaced the disk segment, and a merged segment
+  /// that outgrew it joined the bottom segments: the policy can merge them now. An ingest ends no
+  /// merge operation, so the activation is what the two share.
+  /// </summary>
+  void OnDiskSegmentActivated(
       IZoneTreeMaintenance<TKey, TValue> zoneTree,
       IDiskSegment<TKey, TValue> newDiskSegment,
       bool isBottomSegment)
   {
+    // The end of a bottom segments merge applies the policy again.
+    if (!isBottomSegment)
+      StartBottomSegmentsMergeByPolicy();
   }
 
   void OnMutableSegmentMovedForward(IZoneTreeMaintenance<TKey, TValue> zoneTree)
@@ -391,7 +399,7 @@ public sealed class ZoneTreeMaintainer<TKey, TValue> : IMaintainer, IDisposable
     PeriodicTimerCancellationTokenSource.Cancel();
     PeriodicTimerCancellationTokenSource.Dispose();
     Maintenance.OnMutableSegmentMovedForward -= OnMutableSegmentMovedForward;
-    Maintenance.OnDiskSegmentCreated -= OnDiskSegmentCreated;
+    Maintenance.OnDiskSegmentActivated -= OnDiskSegmentActivated;
     Maintenance.OnMergeOperationEnded -= OnMergeOperationEnded;
     Maintenance.OnZoneTreeIsDisposing -= OnZoneTreeIsDisposing;
     Maintenance.OnBottomSegmentsMergeOperationEnded -= OnBottomSegmentsMergeOperationEnded;

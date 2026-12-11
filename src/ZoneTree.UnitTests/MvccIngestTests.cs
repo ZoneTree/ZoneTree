@@ -673,4 +673,166 @@ public sealed class MvccIngestTests
     Assert.That(ReadAll(tree).Count, Is.EqualTo(8200));
     Assert.That(Read(tree, 7999), Is.EqualTo(8000));
   }
+
+  /// <summary>
+  /// The disk segment events of an ingest are raised outside the commit locks: a handler can commit
+  /// another transaction, and the commits publish in the order of their timestamps.
+  /// </summary>
+  [Test]
+  public void DiskSegmentEventHandlersOfAnIngestCanCommit()
+  {
+    using var tree = Create(Factory(new InMemoryFileStreamProvider()));
+    var storage = tree.Maintenance.ZoneTree.Maintenance;
+    var events = new List<string>();
+    void commit(int key)
+    {
+      using var tx = tree.BeginTransaction();
+      tx.Upsert(key, key);
+      tx.Commit();
+    }
+    storage.OnDiskSegmentCreated += (_, _, _) =>
+    {
+      events.Add("created");
+      commit(-1);
+    };
+    storage.OnDiskSegmentActivated += (_, _, _) =>
+    {
+      events.Add("activated");
+      commit(-2);
+    };
+    long ingestCommitTimestamp;
+    using (var tx = tree.BeginTransaction())
+    {
+      Assert.That(tx.EnableIngest(), Is.True);
+      WriteRange(tx, 0, 2000, 1);
+      tx.Commit();
+      ingestCommitTimestamp = tx.CommitTimestamp;
+    }
+    Assert.That(events, Is.EqualTo(new[] { "created", "activated" }));
+    Assert.That(DiskSegmentLength(tree), Is.EqualTo(2000));
+    // The handler of the activation committed after the ingest, and published after it.
+    Assert.That(((MvccZoneTree<int, int>)tree).LastCommitTimestamp, Is.GreaterThan(ingestCommitTimestamp));
+    Assert.That(Read(tree, -1), Is.EqualTo(-1));
+    Assert.That(Read(tree, -2), Is.EqualTo(-2));
+    Assert.That(Read(tree, 1999), Is.EqualTo(2000));
+  }
+
+  /// <summary>
+  /// A handler of a disk segment creation runs while an ingest or a merge of read-only segments
+  /// replaces the disk segment. An ingest it commits goes through the write ahead log, so the outer
+  /// one does not publish its segment over the ingested one.
+  /// </summary>
+  [TestCase(true)]
+  [TestCase(false)]
+  public void AnIngestInAHandlerOfADiskSegmentCreationGoesThroughTheWal(bool duringIngest)
+  {
+    var files = new InMemoryFileStreamProvider();
+    int expectedCount;
+    using (var tree = Create(Factory(files)))
+    {
+      var storage = tree.Maintenance.ZoneTree.Maintenance;
+      var isNested = false;
+      storage.OnDiskSegmentCreated += (_, _, _) =>
+      {
+        if (isNested)
+          return;
+        isNested = true;
+        Ingest(tree, Enumerable.Range(10_000, 2000), 1);
+      };
+      if (duringIngest)
+      {
+        Ingest(tree, Enumerable.Range(0, 2000), 1);
+        // Only the outer ingest merged into the disk segment.
+        Assert.That(DiskSegmentLength(tree), Is.EqualTo(2000));
+        expectedCount = 4000;
+      }
+      else
+      {
+        using (var tx = tree.BeginTransaction())
+        {
+          WriteRange(tx, 0, 100, 1);
+          tx.Commit();
+        }
+        storage.MoveMutableSegmentForward();
+        storage.StartMergeOperation().Join();
+        expectedCount = 2100;
+      }
+      Assert.That(isNested, Is.True);
+      Assert.That(ReadAll(tree).Count, Is.EqualTo(expectedCount));
+      Assert.That(Read(tree, 11_999), Is.EqualTo(12_000));
+    }
+    using var reopened = Open(Factory(files));
+    Assert.That(ReadAll(reopened).Count, Is.EqualTo(expectedCount));
+    Assert.That(Read(reopened, 11_999), Is.EqualTo(12_000));
+  }
+
+  /// <summary>
+  /// Ingests whose merged segments outgrow the disk segment add bottom segments, and the maintainer
+  /// merges them by its policy, as it does after merges of read-only segments.
+  /// </summary>
+  [Test]
+  public void TheMaintainerMergesTheBottomSegmentsThatIngestsAdd()
+  {
+    var files = new InMemoryFileStreamProvider();
+    using var tree = Create(Factory(files).SetDiskSegmentMaxItemCount(500));
+    using var maintainer = tree.CreateMaintainer();
+    for (var i = 0; i < 8; ++i)
+    {
+      Ingest(tree, Enumerable.Range(i * 1000, 1000), 1);
+      maintainer.WaitForBackgroundThreads();
+    }
+    // Each ingest added a bottom segment of 1,000 records, and no merge of read-only segments ran:
+    // the mutable segment holds only the status records.
+    Assert.That(BottomSegmentCount(tree), Is.LessThan(4));
+    Assert.That(ReadAll(tree).Count, Is.EqualTo(8000));
+  }
+
+  /// <summary>
+  /// A transaction that enables ingest and writes nothing commits as a transaction without writes:
+  /// at its snapshot, so a later commit of a key it read does not make it conflict.
+  /// </summary>
+  [Test]
+  public void AnIngestThatWroteNothingCommitsAtItsSnapshot()
+  {
+    using var tree = Create(Factory(new InMemoryFileStreamProvider()));
+    var storage = tree.Maintenance.ZoneTree.Maintenance;
+    using var tx = tree.BeginTransaction(TransactionIsolationLevel.Serializable);
+    var records = storage.MutableSegment.Length;
+    Assert.That(tx.EnableIngest(), Is.True);
+    // The status record waits for versions to ingest.
+    Assert.That(storage.MutableSegment.Length, Is.EqualTo(records));
+    Assert.That(tx.TryGet(1, out _), Is.False);
+    using (var other = tree.BeginTransaction())
+    {
+      other.Upsert(1, 1);
+      other.Commit();
+    }
+    Assert.That(tx.TryCommit(), Is.True);
+    Assert.That(Read(tree, 1), Is.EqualTo(1));
+  }
+
+  /// <summary>
+  /// Part lengths whose maximum is less than twice the minimum can leave no equal split of the run in
+  /// between. The parts then hold the maximum, and the last the rest, so a later merge reuses them.
+  /// </summary>
+  [Test]
+  public void IngestedPartsOfANarrowLengthRangeStayReusable()
+  {
+    var factory = Factory(new InMemoryFileStreamProvider())
+        .ConfigureDiskSegmentOptions(options =>
+        {
+          options.MinimumRecordCount = 400;
+          options.MaximumRecordCount = 500;
+        });
+    using var tree = Create(factory);
+    // Three equal parts of 1,001 records would hold 333 or 334, fewer than a merge reuses.
+    Ingest(tree, Enumerable.Range(0, 1001), 1);
+    Assert.That(PartLengths(tree), Is.EqualTo(new long[] { 500, 500, 1 }));
+    var oldParts = PartIds(tree);
+    Ingest(tree, Enumerable.Range(10_000, 1000), 2);
+    var newParts = PartIds(tree);
+    Assert.That(newParts, Does.Contain(oldParts[0]));
+    Assert.That(newParts, Does.Contain(oldParts[1]));
+    Assert.That(ReadAll(tree).Count, Is.EqualTo(2001));
+  }
 }

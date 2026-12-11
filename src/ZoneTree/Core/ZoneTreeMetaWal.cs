@@ -130,6 +130,11 @@ public sealed class ZoneTreeMetaWal<TKey, TValue> : IDisposable
     AppendRecord(record);
   }
 
+  /// <summary>
+  /// Records that a merged segment that outgrew the disk segment joins the bottom segments as the
+  /// newest, and that the disk segment empties: one record, so no crash leaves the disk segment
+  /// next to the segment that reused its parts.
+  /// </summary>
   public void EnqueueBottomSegment(long segmentId)
   {
     var record = new MetaWalRecord
@@ -150,11 +155,15 @@ public sealed class ZoneTreeMetaWal<TKey, TValue> : IDisposable
     AppendRecord(record);
   }
 
-  public void InsertBottomSegment(long segmentId, int index)
+  /// <summary>
+  /// Records that a bottom segments merge's segment takes the place of the bottom segment at the
+  /// index, the oldest it merged, whose parts it reused: one record, so no crash leaves both.
+  /// </summary>
+  public void ReplaceBottomSegment(long segmentId, int index)
   {
     var record = new MetaWalRecord
     {
-      Operation = MetaWalOperation.InsertBottomSegment,
+      Operation = MetaWalOperation.ReplaceBottomSegment,
       SegmentId = segmentId,
       Index = index
     };
@@ -442,7 +451,7 @@ public enum MetaWalOperation
   NewDiskSegment,
   EnqueueBottomSegment,
   DequeueBottomSegment,
-  InsertBottomSegment,
+  ReplaceBottomSegment,
   DeleteBottomSegment,
   EnqueueMaximumOpIndex,
 }

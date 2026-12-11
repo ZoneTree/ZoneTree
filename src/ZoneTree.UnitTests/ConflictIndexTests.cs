@@ -96,6 +96,41 @@ public sealed class ConflictIndexTests
     Assert.That(index.HasCommitAfter(Range(10, 1), 0), Is.False);
   }
 
+  static KeyRange<int>[] Range(int low, int high, bool isLowExclusive, bool isHighExclusive) =>
+  [
+    new KeyRange<int>
+    {
+      Low = low,
+      HasLow = true,
+      IsLowExclusive = isLowExclusive,
+      High = high,
+      HasHigh = true,
+      IsHighExclusive = isHighExclusive
+    }
+  ];
+
+  [Test]
+  public void AnExclusiveBoundLeavesOutItsKey()
+  {
+    var index = CreateIndex();
+    // The commit of 7 is the recent batch, and it moved the commit of 5 to the generation's tree.
+    index.Add([5], 10);
+    index.Add([7], 20);
+
+    // 5, committed at 10, in the tree.
+    Assert.That(index.HasCommitAfter(Range(5, 6, false, false), 9), Is.True);
+    Assert.That(index.HasCommitAfter(Range(5, 6, true, false), 9), Is.False);
+    Assert.That(index.HasCommitAfter(Range(4, 5, false, false), 9), Is.True);
+    Assert.That(index.HasCommitAfter(Range(4, 5, false, true), 9), Is.False);
+    Assert.That(index.HasCommitAfter(Range(4, 6, true, true), 9), Is.True);
+    // 7, committed at 20, in the recent batch.
+    Assert.That(index.HasCommitAfter(Range(7, 8, false, false), 15), Is.True);
+    Assert.That(index.HasCommitAfter(Range(7, 8, true, false), 15), Is.False);
+    Assert.That(index.HasCommitAfter(Range(6, 7, false, false), 15), Is.True);
+    Assert.That(index.HasCommitAfter(Range(6, 7, false, true), 15), Is.False);
+    Assert.That(index.HasCommitAfter(Range(6, 8, true, true), 15), Is.True);
+  }
+
   [Test]
   public void ARangeReadsPastOlderCommitsToTheNewerOne()
   {

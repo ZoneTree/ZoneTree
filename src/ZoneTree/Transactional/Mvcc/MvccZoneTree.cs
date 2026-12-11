@@ -850,9 +850,9 @@ public sealed class MvccZoneTree<TKey, TValue> :
   }
 
   /// <summary>
-  /// Drops the merged segment of a prepared ingest unless the commit attached it, and lets the
-  /// merges of the disk segment go on. Called on the thread that prepared it, once the commit
-  /// attached the segment or failed.
+  /// Raises the activation of the merged segment of a prepared ingest if the commit attached it, or
+  /// drops it unless the attach began, and lets the merges of the disk segment go on. Called on the
+  /// thread that prepared it, once the commit attached the segment or failed, outside the commit locks.
   /// </summary>
   internal void ReleaseIngest(MvccTransaction<TKey, TValue> transaction)
   {
@@ -864,7 +864,8 @@ public sealed class MvccZoneTree<TKey, TValue> :
   /// <summary>
   /// Prepares the ingest segment of a committing transaction, after its operations stopped and before
   /// the commit gate. The segment is merged into a new disk segment for the commit to attach, unless a
-  /// segment newer than the disk segment holds one of its keys; then its records go through the write
+  /// segment newer than the disk segment holds one of its keys, or the thread merges into the disk
+  /// segment already, as a handler of a disk segment event does; then its records go through the write
   /// ahead log instead, and the commit goes on like any other.
   /// </summary>
   /// <remarks>
@@ -914,7 +915,11 @@ public sealed class MvccZoneTree<TKey, TValue> :
       return;
     }
     Array.Resize(ref userKeys, dataCount);
-    if (dataCount < MinimumIngestRecordCount || !AreAbsentAboveDiskSegment(userKeys))
+    // The versions go to the storage tree either way, after their status record.
+    transaction.StoreIngestStatus();
+    if (dataCount < MinimumIngestRecordCount ||
+        CoreStorage.IsMergingOnCurrentThread ||
+        !AreAbsentAboveDiskSegment(userKeys))
     {
       transaction.WriteIngestedRecordsToStorage(keys, values, count);
       CoreStorage.RemoveIngestSegment(segment);
