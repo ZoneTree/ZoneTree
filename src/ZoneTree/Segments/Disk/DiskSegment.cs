@@ -905,6 +905,54 @@ public abstract class DiskSegment<TKey, TValue> : IDiskSegment<TKey, TValue>
     return result >= 0 ? result : ~result;
   }
 
+  /// <summary>
+  /// Estimates the position of the first key at or after a key from the sparse array, without
+  /// reading the disk: the middle of the gap between the sparse array entries around it, less
+  /// than half a sparse array step from the exact position. Without a sparse array, the
+  /// position is exact.
+  /// </summary>
+  internal long EstimateFirstGreaterOrEqualPosition(in TKey key)
+  {
+    if (TryGetDenseKeyPosition(in key, out var densePosition))
+      return Math.Max(densePosition, 0);
+    var entries = SparseArray;
+    var count = entries.Count;
+    if (count == 0)
+      return GetFirstGreaterOrEqualPosition(in key);
+    var index = FindFirstGreaterOrEqualPositionInSparseArray(key);
+    if (index == count)
+      return Length;
+    var entry = entries[index];
+    if (index == 0 || Comparer.Compare(in entry.Key, in key) == 0)
+      return entry.Index;
+    var lower = entries[index - 1].Index + 1;
+    return lower + (entry.Index - lower) / 2;
+  }
+
+  /// <summary>
+  /// A key at or a little before a position, from the sparse array without reading the disk:
+  /// the key of the last sparse array entry at or before the position. Without a sparse
+  /// array, the key at the position.
+  /// </summary>
+  internal TKey GetKeyNear(long index)
+  {
+    var entries = SparseArray;
+    var count = entries.Count;
+    if (count == 0)
+      return GetKey(index);
+    var lower = 0;
+    var upper = count - 1;
+    while (lower < upper)
+    {
+      var mid = (lower + upper + 1) >>> 1;
+      if (entries[mid].Index <= index)
+        lower = mid;
+      else
+        upper = mid - 1;
+    }
+    return entries[lower].Key;
+  }
+
   public virtual void ReleaseResources()
   {
     DisposeSearchHints();

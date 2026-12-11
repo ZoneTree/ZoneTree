@@ -23,6 +23,29 @@ public interface IMaintainer : IDisposable
   int MaximumReadOnlySegmentCount { get; set; }
 
   /// <summary>
+  /// The number of bottom segments at which the maintainer merges them in the background,
+  /// size-tiered: from the newest bottom segment, each older one joins while it holds at most
+  /// <see cref="BottomSegmentsSizeRatio"/> times the records joined so far, and the joined
+  /// segments merge into one once at least this many joined. A value below 2 turns the
+  /// merges off. The default value is 4.
+  /// </summary>
+  /// <remarks>
+  /// A disk segment moves into the bottom layer once a merge makes it larger than
+  /// <see cref="Options.ZoneTreeOptions{TKey, TValue}.DiskSegmentMaxItemCount"/>. Every lookup
+  /// and iterator reads every bottom segment, so the merges keep their number logarithmic in
+  /// the record count, and each record is rewritten a logarithmic number of times. The check
+  /// runs after every successful merge and bottom segments merge.
+  /// </remarks>
+  int MinimumBottomSegmentsToMerge { get; set; }
+
+  /// <summary>
+  /// The size ratio of the bottom segments merge policy: an older bottom segment joins a
+  /// merge while it holds at most this many times the records of the newer segments joined
+  /// before it. See <see cref="MinimumBottomSegmentsToMerge"/>. The default value is 2.
+  /// </summary>
+  double BottomSegmentsSizeRatio { get; set; }
+
+  /// <summary>
   /// Gets or sets a value indicating whether a periodic cleanup job is enabled to release 
   /// unused block and key/value caches in disk segments.
   /// Toggling this property starts or stops the associated periodic timer.
@@ -88,4 +111,10 @@ public interface IMaintainer : IDisposable
   /// <param name="fromIndex">The starting index of the range of segments to merge.</param>
   /// <param name="toIndex">The ending index of the range of segments to merge.</param>
   void StartBottomSegmentsMerge(int fromIndex = 0, int toIndex = int.MaxValue);
+
+  /// <summary>
+  /// Merges every bottom segment into one and blocks until the merge ends. Running merges
+  /// end first. Bottom segments that a concurrent merge adds meanwhile can remain.
+  /// </summary>
+  void MergeAllBottomSegments();
 }
