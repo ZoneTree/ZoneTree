@@ -118,6 +118,26 @@ public interface IZoneTree<TKey, TValue> : IDisposable
   long Upsert(in TKey key, in TValue value);
 
   /// <summary>
+  /// Adds or updates the key/value pairs in order, as consecutive
+  /// <see cref="Upsert(in TKey, in TValue)"/> calls would.
+  /// </summary>
+  /// <remarks>
+  /// It is thread-safe, and costs less per pair than single upserts: the write ahead log appends
+  /// the pairs in batches, and the memory segment writes consecutive keys of one leaf under one
+  /// lock, so sorted or nearby keys write faster. Readers can see a part of the pairs before it
+  /// returns, and a crash keeps a prefix of them, as for single upserts.
+  /// </remarks>
+  /// <param name="keys">The keys.</param>
+  /// <param name="values">The values, one for each key.</param>
+  void UpsertMany(ReadOnlySpan<TKey> keys, ReadOnlySpan<TValue> values)
+  {
+    if (keys.Length != values.Length)
+      throw new ArgumentException("The keys and values differ in length.");
+    for (var i = 0; i < keys.Length; ++i)
+      Upsert(in keys[i], in values[i]);
+  }
+
+  /// <summary>
   /// Adds or updates the specified key with a value getter.
   /// Value getter receives the operation index as an argument.
   /// It is useful when the user wants to save the operation index into the record.
@@ -148,6 +168,22 @@ public interface IZoneTree<TKey, TValue> : IDisposable
   /// <param name="key">The key of the element to delete.</param>
   /// <returns>The operation index assigned to the delete marker.</returns>
   long ForceDelete(in TKey key);
+
+  /// <summary>
+  /// Deletes the keys regardless of existence, in order, as consecutive
+  /// <see cref="ForceDelete(in TKey)"/> calls would.
+  /// </summary>
+  /// <remarks>
+  /// It costs less per key than single deletes, as <see cref="UpsertMany"/> does: the write ahead log
+  /// appends the deletions in batches, and the memory segment writes consecutive keys of one leaf under
+  /// one lock, so sorted keys delete faster. A crash keeps a prefix of them, as for single deletes.
+  /// </remarks>
+  /// <param name="keys">The keys to delete.</param>
+  void ForceDeleteMany(ReadOnlySpan<TKey> keys)
+  {
+    for (var i = 0; i < keys.Length; ++i)
+      ForceDelete(in keys[i]);
+  }
 
   /// <summary>
   /// Locks the key until the returned scope is disposed.

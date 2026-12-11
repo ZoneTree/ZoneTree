@@ -1,3 +1,4 @@
+using System.Buffers;
 using ZoneTree.Collections;
 using ZoneTree.Comparers;
 using ZoneTree.Core;
@@ -214,6 +215,102 @@ public sealed class MutableSegment<TKey, TValue> : IMutableSegment<TKey, TValue>
       var result = BPlusTree.Upsert(in key, valueGetter, out var value, out opIndex);
       WriteAheadLog.Append(in key, in value, opIndex);
       return result ? AddOrUpdateResult.ADDED : AddOrUpdateResult.UPDATED;
+    }
+    finally
+    {
+      Interlocked.Decrement(ref WritesInProgress);
+    }
+  }
+
+  /// <summary>
+  /// Upserts the keys, all of them unless the segment is frozen or full when the call begins.
+  /// </summary>
+  /// <remarks>
+  /// The segment takes the whole batch once it has room for one more key, so it can exceed its
+  /// maximum item count by the batch, as concurrent single writes can. The B+tree writes nearby keys
+  /// under one leaf lock, and the write ahead log appends the batch at once, so neither is paid per key.
+  /// The batch counts as one write in progress: freezing waits for its WAL records like for a single write's.
+  /// </remarks>
+  public int UpsertMany(ReadOnlySpan<TKey> keys, ReadOnlySpan<TValue> values, out AddOrUpdateResult status)
+  {
+    if (keys.Length != values.Length)
+      throw new ArgumentException("The keys and values differ in length.");
+    try
+    {
+      Interlocked.Increment(ref WritesInProgress);
+
+      if (IsFrozenFlag)
+      {
+        status = AddOrUpdateResult.RETRY_SEGMENT_IS_FROZEN;
+        return 0;
+      }
+
+      if (BPlusTree.Length >= MutableSegmentMaxItemCount)
+      {
+        status = AddOrUpdateResult.RETRY_SEGMENT_IS_FULL;
+        return 0;
+      }
+      var opIndexes = ArrayPool<long>.Shared.Rent(keys.Length);
+      try
+      {
+        for (var i = 0; i < keys.Length; ++i)
+          AddToBloomFilter(in keys[i]);
+        var written = 0;
+        BPlusTree.UpsertMany(keys, values, opIndexes, ref written);
+        WriteAheadLog.AppendBatch(keys, values, opIndexes.AsSpan(0, keys.Length));
+      }
+      finally
+      {
+        ArrayPool<long>.Shared.Return(opIndexes);
+      }
+      status = AddOrUpdateResult.ADDED;
+      return keys.Length;
+    }
+    finally
+    {
+      Interlocked.Decrement(ref WritesInProgress);
+    }
+  }
+
+  /// <summary>
+  /// Deletes the keys, all of them unless the segment is frozen or full when the call begins,
+  /// like <see cref="UpsertMany"/> writes them: nearby keys under one leaf lock, and one WAL append for the batch.
+  /// </summary>
+  public int DeleteMany(ReadOnlySpan<TKey> keys, out AddOrUpdateResult status)
+  {
+    try
+    {
+      Interlocked.Increment(ref WritesInProgress);
+
+      if (IsFrozenFlag)
+      {
+        status = AddOrUpdateResult.RETRY_SEGMENT_IS_FROZEN;
+        return 0;
+      }
+
+      if (BPlusTree.Length >= MutableSegmentMaxItemCount)
+      {
+        status = AddOrUpdateResult.RETRY_SEGMENT_IS_FULL;
+        return 0;
+      }
+      var opIndexes = ArrayPool<long>.Shared.Rent(keys.Length);
+      var values = ArrayPool<TValue>.Shared.Rent(keys.Length);
+      try
+      {
+        for (var i = 0; i < keys.Length; ++i)
+          AddToBloomFilter(in keys[i]);
+        var written = 0;
+        BPlusTree.DeleteMany(keys, values, opIndexes, ref written, MarkValueDeleted);
+        WriteAheadLog.AppendBatch(keys, values.AsSpan(0, keys.Length), opIndexes.AsSpan(0, keys.Length));
+      }
+      finally
+      {
+        ArrayPool<long>.Shared.Return(opIndexes);
+        ArrayPool<TValue>.Shared.Return(values,
+            System.Runtime.CompilerServices.RuntimeHelpers.IsReferenceOrContainsReferences<TValue>());
+      }
+      status = AddOrUpdateResult.ADDED;
+      return keys.Length;
     }
     finally
     {

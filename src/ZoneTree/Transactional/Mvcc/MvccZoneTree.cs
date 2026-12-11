@@ -570,20 +570,22 @@ public sealed class MvccZoneTree<TKey, TValue> :
     var hasConflict = false;
     long commitTimestamp = 0;
     PendingCommit pending = null;
-    // What the commit wrote is read before the commit lock, which covers no I/O.
+    // What the commit wrote is read before the commit lock, which covers no I/O. Sorting
+    // the keys of a large commit takes a while, and the other commits need not wait for it.
+    // The operations stopped, so the keys no longer change.
     var replicator = CommitReplicator;
     object captured = null;
-    if (replicator != null)
+    TKey[] keys;
+    try
     {
-      try
-      {
-        captured = replicator.Capture(transaction.TransactionId, transaction.GetWrittenKeys());
-      }
-      catch
-      {
-        Rollback(transaction);
-        throw;
-      }
+      keys = transaction.GetWrittenKeys();
+      if (replicator != null)
+        captured = replicator.Capture(transaction.TransactionId, keys);
+    }
+    catch
+    {
+      Rollback(transaction);
+      throw;
     }
     lock (CommitLock)
     {
@@ -600,7 +602,6 @@ public sealed class MvccZoneTree<TKey, TValue> :
             transaction.ConflictsWith(ConflictIndex);
         if (!hasConflict)
         {
-          var keys = transaction.GetWrittenKeys();
           lock (StateLock)
             commitTimestamp = NextTimestamp();
           // Committers check conflicts under this lock, so none sees the keys before the
@@ -803,8 +804,7 @@ public sealed class MvccZoneTree<TKey, TValue> :
     {
       try
       {
-        foreach (var key in transaction.WrittenKeysForRollback)
-          Storage.ForceDelete(VersionedKey<TKey>.Data(in key, transaction.TransactionId));
+        DeleteVersions(transaction);
         // Delete the status after its versions. An explicit WAL sync is needed
         // to guarantee that all of these deletions survive a crash together.
         Storage.ForceDelete(VersionedKey<TKey>.TransactionStatus(transaction.TransactionId));
@@ -824,6 +824,40 @@ public sealed class MvccZoneTree<TKey, TValue> :
         RolledBackTransactions.Enqueue(entry);
       }
       EndTransactionLocked(transaction);
+    }
+  }
+
+  /// <summary>
+  /// The most versions a rollback hands the storage tree at once.
+  /// </summary>
+  const int RollbackBatchSize = 4096;
+
+  /// <summary>
+  /// Deletes the versions a rolled back transaction wrote, in batches of the storage tree's batched
+  /// deletes: its write ahead log appends a batch at once, and its memory segment deletes the keys of one
+  /// leaf under one lock. The keys are deleted sorted and once each when they can be sorted, and as
+  /// written otherwise, since a comparer that fails must not lose a version.
+  /// </summary>
+  void DeleteVersions(MvccTransaction<TKey, TValue> transaction)
+  {
+    IReadOnlyList<TKey> keys;
+    try
+    {
+      keys = transaction.GetWrittenKeys();
+    }
+    catch (Exception)
+    {
+      keys = transaction.WrittenKeysForRollback;
+    }
+    var count = keys.Count;
+    var batch = new VersionedKey<TKey>[Math.Min(count, RollbackBatchSize)];
+    var id = transaction.TransactionId;
+    for (var start = 0; start < count; start += batch.Length)
+    {
+      var length = Math.Min(batch.Length, count - start);
+      for (var i = 0; i < length; ++i)
+        batch[i] = VersionedKey<TKey>.Data(keys[start + i], id);
+      Storage.ForceDeleteMany(batch.AsSpan(0, length));
     }
   }
 

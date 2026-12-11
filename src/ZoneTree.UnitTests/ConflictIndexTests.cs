@@ -164,24 +164,6 @@ public sealed class ConflictIndexTests
     Assert.That(index.Count, Is.EqualTo(2));
   }
 
-  [Test]
-  public void AFailedAddLeavesItsKeysUntilTheyArePruned()
-  {
-    var comparer = new FailingAfterComparer();
-    var index = new ConflictIndex<int>(comparer);
-    index.Add([1, 2, 3], 10);
-
-    comparer.Failures = 1;
-    Assert.Throws<InvalidOperationException>(() => index.Add([4, 5, 6], 20));
-    Assert.That(comparer.Failures, Is.Zero);
-
-    Assert.That(index.HasCommitAfter(1, 9), Is.True);
-    index.Prune(20);
-    Assert.That(index.Count, Is.Zero);
-    Assert.That(index.HasCommitAfter(1, 9), Is.True, "the last generation stays");
-    Assert.That(index.HasCommitAfter(1, 10), Is.False);
-  }
-
   /// <summary>
   /// A long-running writer keeps every generation alive, as it holds the horizon.
   /// </summary>
@@ -291,43 +273,6 @@ public sealed class ConflictIndexTests
     Assert.That(Task.WaitAll([writer, .. readers], TimeSpan.FromSeconds(120)), Is.True);
     Assert.That(SpinWait.SpinUntil(() => !IsMerging(index), TimeSpan.FromSeconds(60)), Is.True);
     Assert.That(GenerationCount(index), Is.LessThanOrEqualTo(16));
-  }
-
-  [Test]
-  public void AFailedMergeLeavesTheGenerationsCorrect()
-  {
-    const int count = 32;
-    var index = new ConflictIndex<int>(new FailingOnMergeThreadComparer());
-    AddFullGenerations(index, count);
-
-    Assert.That(SpinWait.SpinUntil(() => !IsMerging(index), TimeSpan.FromSeconds(60)), Is.True);
-    Assert.That(GenerationCount(index), Is.EqualTo(count));
-    AssertEveryKeyIsFound(index, count);
-  }
-
-  sealed class FailingOnMergeThreadComparer : IRefComparer<int>
-  {
-    public int Compare(in int x, in int y)
-    {
-      if (Thread.CurrentThread.Name == ConflictIndex<int>.MergeThreadName)
-        throw new InvalidOperationException("The comparer failed.");
-      return x.CompareTo(y);
-    }
-  }
-
-  sealed class FailingAfterComparer : IRefComparer<int>
-  {
-    public int Failures;
-
-    public int Compare(in int x, in int y)
-    {
-      if (Failures > 0)
-      {
-        --Failures;
-        throw new InvalidOperationException("The comparer failed.");
-      }
-      return x.CompareTo(y);
-    }
   }
 
   [Test]

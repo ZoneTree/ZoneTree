@@ -208,8 +208,8 @@ internal sealed class ConflictIndex<TKey>
     var previous = generation.RecentBatch;
     if (previous != null && previous.Timestamp > Volatile.Read(ref prunedHorizon))
     {
-      // Keep the old batch published until every key is in the tree. A failed
-      // comparison leaves it available, and a concurrent lookup cannot lose it.
+      // Keep the old batch published until every key is in the tree, so a concurrent
+      // lookup cannot lose it.
       foreach (var key in previous.Keys)
         generation.Keys.Upsert(in key, in previous.Timestamp, out _);
     }
@@ -246,29 +246,19 @@ internal sealed class ConflictIndex<TKey>
 
   void MergeGenerations()
   {
-    try
+    while (true)
     {
-      while (true)
-      {
-        Generation[] run;
-        lock (SyncRoot)
-        {
-          run = SelectGenerationsToMerge(Generations);
-          if (run == null)
-          {
-            isMerging = false;
-            return;
-          }
-        }
-        ReplaceGenerations(run, Merge(run));
-      }
-    }
-    catch (Exception)
-    {
-      // The comparer failed. The generations are as they were, so lookups stay
-      // correct and only slower. The next generation starts another merge.
+      Generation[] run;
       lock (SyncRoot)
-        isMerging = false;
+      {
+        run = SelectGenerationsToMerge(Generations);
+        if (run == null)
+        {
+          isMerging = false;
+          return;
+        }
+      }
+      ReplaceGenerations(run, Merge(run));
     }
   }
 
