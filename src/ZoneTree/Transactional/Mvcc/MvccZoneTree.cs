@@ -266,6 +266,9 @@ public sealed class MvccZoneTree<TKey, TValue> :
       LockStripeCount = 1,
       DiskSegmentMaxItemCount = options.DiskSegmentMaxItemCount,
       Comparer = new VersionedKeyComparer<TKey>(options.Comparer),
+      KeyPrefixProvider = options.KeyPrefixProvider == null
+          ? null
+          : new VersionedKeyPrefixProvider<TKey>(options.KeyPrefixProvider),
       KeySerializer = new VersionedKeySerializer<TKey>(options.KeySerializer),
       ValueSerializer = new VersionedValueSerializer<TValue>(options.ValueSerializer),
       IsDeleted = static (in VersionedKey<TKey> _, in VersionedValue<TValue> value) =>

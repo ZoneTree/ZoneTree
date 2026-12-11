@@ -74,7 +74,79 @@ public abstract class DiskSegment<TKey, TValue> : IDiskSegment<TKey, TValue>
 
   protected int ValueSize;
 
-  protected IReadOnlyList<SparseArrayEntry<TKey, TValue>> SparseArray = Array.Empty<SparseArrayEntry<TKey, TValue>>();
+  /// <summary>
+  /// The sparse array in flat arrays: its keys, their positions and, with a key prefix
+  /// provider, their prefixes. A search reads them without following references.
+  /// </summary>
+  sealed class SparseIndex
+  {
+    public static readonly SparseIndex Empty = new(Array.Empty<SparseArrayEntry<TKey, TValue>>(), null);
+
+    public readonly IReadOnlyList<SparseArrayEntry<TKey, TValue>> Entries;
+
+    public readonly TKey[] Keys;
+
+    public readonly long[] Positions;
+
+    public readonly KeyPrefix[] Prefixes;
+
+    public SparseIndex(
+        IReadOnlyList<SparseArrayEntry<TKey, TValue>> entries,
+        IKeyPrefixProvider<TKey> keyPrefixProvider)
+    {
+      Entries = entries;
+      var count = entries.Count;
+      Keys = new TKey[count];
+      Positions = new long[count];
+      if (keyPrefixProvider != null)
+        Prefixes = new KeyPrefix[count];
+      for (var i = 0; i < count; ++i)
+      {
+        var entry = entries[i];
+        Keys[i] = entry.Key;
+        Positions[i] = entry.Index;
+        if (Prefixes != null)
+          Prefixes[i] = keyPrefixProvider.GetPrefix(in entry.Key);
+      }
+    }
+
+    public int Count => Keys.Length;
+  }
+
+  volatile SparseIndex Sparse = SparseIndex.Empty;
+
+  protected IReadOnlyList<SparseArrayEntry<TKey, TValue>> SparseArray
+  {
+    get => Sparse.Entries;
+    set => Sparse = new SparseIndex(value, KeyPrefixProvider);
+  }
+
+  /// <summary>
+  /// The tree's key prefix provider, or null.
+  /// </summary>
+  protected readonly IKeyPrefixProvider<TKey> KeyPrefixProvider;
+
+  /// <summary>
+  /// The prefixes of the segment's keys by position, filled a chunk at a time by the
+  /// searches that need them. Created on the first search of a tree with a key prefix provider.
+  /// </summary>
+  sealed class DensePrefixes
+  {
+    public const int ChunkShift = 6;
+
+    // Chunks that are not filled are never read, so the array starts uninitialized.
+    public readonly KeyPrefix[] Prefixes;
+
+    public readonly byte[] Filled;
+
+    public DensePrefixes(long length)
+    {
+      Prefixes = GC.AllocateUninitializedArray<KeyPrefix>((int)length);
+      Filled = new byte[(length + (1 << ChunkShift) - 1) >> ChunkShift];
+    }
+  }
+
+  DensePrefixes Dense;
 
   ReadEntriesDelegate<TKey, TValue> ReadEntriesHandler;
 
@@ -195,6 +267,7 @@ public abstract class DiskSegment<TKey, TValue> : IDiskSegment<TKey, TValue>
     Options = options;
     SegmentId = segmentId;
     Comparer = options.Comparer;
+    KeyPrefixProvider = options.KeyPrefixProvider;
     KeySerializer = options.KeySerializer;
     ValueSerializer = options.ValueSerializer;
     var diskOptions = options.DiskSegmentOptions;
@@ -219,6 +292,7 @@ public abstract class DiskSegment<TKey, TValue> : IDiskSegment<TKey, TValue>
     DataDevice = dataDevice;
 
     Comparer = options.Comparer;
+    KeyPrefixProvider = options.KeyPrefixProvider;
     KeySerializer = options.KeySerializer;
     ValueSerializer = options.ValueSerializer;
     var diskOptions = options.DiskSegmentOptions;
@@ -238,21 +312,23 @@ public abstract class DiskSegment<TKey, TValue> : IDiskSegment<TKey, TValue>
   {
     if (TryGetDenseKeyPosition(in key, out var densePosition))
       return (ulong)densePosition < (ulong)Length;
-    var sparseArrayLength = SparseArray.Count;
+    var sparse = Sparse;
+    var sparseArrayLength = sparse.Count;
+    var prefix = GetPrefix(in key);
     long lower = 0;
     long upper = Length - 1;
 
     if (sparseArrayLength != 0)
     {
-      (var index, var found) = SearchLastSmallerOrEqualPositionInSparseArray(in key);
+      (var index, var found) = SearchLastSmallerOrEqualPositionInSparseArray(sparse, in key, in prefix);
       if (found)
         return true;
       if (index == -1 || index == sparseArrayLength - 1)
         return false;
-      lower = SparseArray[index].Index;
-      upper = SparseArray[index + 1].Index - 1;
+      lower = sparse.Positions[index];
+      upper = sparse.Positions[index + 1] - 1;
     }
-    var res = SearchKeys(in key, lower, upper);
+    var res = SearchWindow(in key, in prefix, lower, upper);
     return res >= 0;
   }
 
@@ -264,6 +340,21 @@ public abstract class DiskSegment<TKey, TValue> : IDiskSegment<TKey, TValue>
   public TValue GetValue(long index)
   {
     return ReadValue(index);
+  }
+
+  public void GetEntry(long index, out TKey key, out TValue value)
+  {
+    ReadEntry(index, out key, out value);
+  }
+
+  /// <summary>
+  /// Reads the key and the value at a position. Variations override it to read
+  /// the record once, without the key and value caches.
+  /// </summary>
+  protected virtual void ReadEntry(long index, out TKey key, out TValue value)
+  {
+    key = ReadKey(index);
+    value = ReadValue(index);
   }
 
   public bool TryGet(in TKey key, out TValue value, ref KeyHashProvider<TKey> keyHashProvider)
@@ -289,18 +380,20 @@ public abstract class DiskSegment<TKey, TValue> : IDiskSegment<TKey, TValue>
       return true;
     }
 
-    var sparseArrayLength = SparseArray.Count;
+    var sparse = Sparse;
+    var sparseArrayLength = sparse.Count;
+    var prefix = GetPrefix(in key);
     long lower = 0;
     long upper = Length - 1;
 
     if (sparseArrayLength != 0)
     {
-      (var index, var found) = SearchLastSmallerOrEqualPositionInSparseArray(in key);
+      (var index, var found) = SearchLastSmallerOrEqualPositionInSparseArray(sparse, in key, in prefix);
       if (found)
       {
         if (searchHint != null)
-          UpdateSearchHint(searchHint, SparseArray[index].Index);
-        value = SparseArray[index].Value;
+          UpdateSearchHint(searchHint, sparse.Positions[index]);
+        value = sparse.Entries[index].Value;
         return true;
       }
       if (index == -1 || index == sparseArrayLength - 1)
@@ -310,10 +403,14 @@ public abstract class DiskSegment<TKey, TValue> : IDiskSegment<TKey, TValue>
         value = default;
         return false;
       }
-      lower = SparseArray[index].Index;
-      upper = SparseArray[index + 1].Index - 1;
+      lower = sparse.Positions[index];
+      upper = sparse.Positions[index + 1] - 1;
     }
-    var result = SearchKeys(in key, lower, upper);
+    var hasEntry = false;
+    TKey foundKey = default;
+    value = default;
+    var result = SearchWindow(in key, in prefix, lower, upper,
+        true, ref hasEntry, ref foundKey, ref value);
     if (result < 0)
     {
       if (searchHint != null)
@@ -323,7 +420,8 @@ public abstract class DiskSegment<TKey, TValue> : IDiskSegment<TKey, TValue>
     }
     if (searchHint != null)
       UpdateSearchHint(searchHint, result);
-    value = GetValue(result);
+    if (!hasEntry)
+      value = GetValue(result);
     return true;
   }
 
@@ -649,84 +747,173 @@ public abstract class DiskSegment<TKey, TValue> : IDiskSegment<TKey, TValue>
 
   protected abstract TValue ReadValue(long index, BlockPin blockPin);
 
-  /// <summary>
-  /// Finds the position of element that is greater or equal than key.
-  /// </summary>
-  /// <param name="key">The key</param>
-  /// <returns>The length of the sparse array or a valid position</returns>
-  int FindFirstGreaterOrEqualPositionInSparseArray(TKey key)
+  [MethodImpl(MethodImplOptions.AggressiveInlining)]
+  KeyPrefix GetPrefix(in TKey key)
   {
-    var list = SparseArray;
-    var comp = Comparer;
-    var left = 0;
-    var right = list.Count - 1;
-    var result = list.Count;
-    while (left <= right)
-    {
-      var mid = left + (right - left) / 2;
-      if (comp.Compare(in list[mid].Key, in key) >= 0)
-      {
-        result = mid;
-        right = mid - 1;
-      }
-      else
-        left = mid + 1;
-    }
-    return result;
+    var provider = KeyPrefixProvider;
+    return provider == null ? default : provider.GetPrefix(in key);
   }
 
   /// <summary>
-  /// Finds the position of element that is smaller or equal than key.
+  /// Finds the last sparse array entry whose key is smaller than or equal to the key.
+  /// Prefixes narrow the search to the entries whose prefix ties with the key's;
+  /// only those compare full keys.
   /// </summary>
-  /// <param name="key">The key</param>
-  /// <returns>-1 or a valid position</returns>
-  int FindLastSmallerOrEqualPositionInSparseArray(TKey key)
+  /// <returns>The entry or -1, and whether its key equals the key.</returns>
+  (int index, bool found) SearchLastSmallerOrEqualPositionInSparseArray(
+      SparseIndex sparse, in TKey key, in KeyPrefix prefix)
   {
-    var list = SparseArray;
-    var comp = Comparer;
+    var count = sparse.Count;
+    if (count == 0)
+      return (-1, false);
+    var keys = sparse.Keys;
     var left = 0;
-    var right = list.Count - 1;
-    var result = -1;
-    while (left <= right)
+    var right = count;
+    var prefixes = sparse.Prefixes;
+    if (prefixes != null)
     {
-      var mid = left + (right - left) / 2;
-      if (comp.Compare(in list[mid].Key, in key) <= 0)
-      {
-        result = mid;
-        left = mid + 1;
-      }
-      else
-        right = mid - 1;
+      left = KeyPrefixSearch.LowerBound(prefixes, 0, count, in prefix);
+      // A smaller prefix means a smaller key, and no key with a larger prefix is smaller.
+      if (left == count || !prefixes[left].Equals(prefix))
+        return (left - 1, false);
+      right = KeyPrefixSearch.UpperBound(prefixes, left + 1, count, in prefix);
     }
-    return result;
+    var comparer = Comparer;
+    // The first entry greater than the key in [left, right), or right.
+    while (left < right)
+    {
+      var mid = (int)((uint)(left + right) >> 1);
+      if (comparer.Compare(in keys[mid], in key) <= 0)
+        left = mid + 1;
+      else
+        right = mid;
+    }
+    var position = left - 1;
+    var found = position >= 0 && comparer.Compare(in keys[position], in key) == 0;
+    return (position, found);
   }
 
-  (int index, bool found) SearchLastSmallerOrEqualPositionInSparseArray(in TKey key)
+  /// <summary>
+  /// Finds the first sparse array entry whose key is greater than or equal to the key.
+  /// </summary>
+  /// <returns>The entry or the entry count, and whether its key equals the key.</returns>
+  (int index, bool found) SearchFirstGreaterOrEqualPositionInSparseArray(
+      SparseIndex sparse, in TKey key, in KeyPrefix prefix)
   {
-    var list = SparseArray;
-    var len = list.Count;
-    if (len == 0)
-      return (-1, false);
-
-    var position = FindLastSmallerOrEqualPositionInSparseArray(key);
-    if (position == -1)
-      return (-1, false);
-    var exactMatch = Comparer.Compare(SparseArray[position].Key, key) == 0;
-    return (position, exactMatch);
-  }
-
-  (int index, bool found) SearchFirstGreaterOrEqualPositionInSparseArray(in TKey key)
-  {
-    var list = SparseArray;
-    var len = list.Count;
-    if (len == 0)
+    var count = sparse.Count;
+    if (count == 0)
       return (0, false);
+    var keys = sparse.Keys;
+    var left = 0;
+    var right = count;
+    var prefixes = sparse.Prefixes;
+    if (prefixes != null)
+    {
+      left = KeyPrefixSearch.LowerBound(prefixes, 0, count, in prefix);
+      if (left == count || !prefixes[left].Equals(prefix))
+        return (left, false);
+      right = KeyPrefixSearch.UpperBound(prefixes, left + 1, count, in prefix);
+    }
+    var comparer = Comparer;
+    while (left < right)
+    {
+      var mid = (int)((uint)(left + right) >> 1);
+      if (comparer.Compare(in keys[mid], in key) < 0)
+        left = mid + 1;
+      else
+        right = mid;
+    }
+    var found = left < count && comparer.Compare(in keys[left], in key) == 0;
+    return (left, found);
+  }
 
-    var position = FindFirstGreaterOrEqualPositionInSparseArray(key);
-    if (position == len)
-      return (len, false);
-    var exactMatch = Comparer.Compare(SparseArray[position].Key, key) == 0;
-    return (position, exactMatch);
+  /// <summary>
+  /// Searches the positions [lower, upper] for the key like <see cref="SearchKeys"/>.
+  /// With a key prefix provider it searches the prefixes of the positions first and
+  /// reads only the keys whose prefix ties with the key's.
+  /// </summary>
+  long SearchWindow(in TKey key, in KeyPrefix prefix, long lower, long upper)
+  {
+    var hasEntry = false;
+    TKey foundKey = default;
+    TValue foundValue = default;
+    return SearchWindow(in key, in prefix, lower, upper,
+        false, ref hasEntry, ref foundKey, ref foundValue);
+  }
+
+  /// <summary>
+  /// Searches the positions [lower, upper] like <see cref="SearchKeys"/>. With readEntry,
+  /// when a single key ties with the key's prefix, the search reads its whole record to
+  /// compare it, and returns the record when its key is at least the key.
+  /// </summary>
+  long SearchWindow(
+      in TKey key, in KeyPrefix prefix, long lower, long upper,
+      bool readEntry, ref bool hasEntry, ref TKey foundKey, ref TValue foundValue)
+  {
+    if (KeyPrefixProvider == null || lower > upper)
+      return SearchKeys(in key, lower, upper);
+    var prefixes = GetDensePrefixes(lower, upper);
+    if (prefixes == null)
+      return SearchKeys(in key, lower, upper);
+    var start = (int)lower;
+    var end = (int)upper + 1;
+    KeyPrefixSearch.Prefetch(prefixes, start, end);
+    var first = KeyPrefixSearch.LowerBound(prefixes, start, end, in prefix);
+    if (first == end || !prefixes[first].Equals(prefix))
+      return ~(long)first;
+    var last = KeyPrefixSearch.UpperBound(prefixes, first + 1, end, in prefix) - 1;
+    if (!readEntry || first != last)
+      return SearchKeys(in key, first, last);
+    ReadEntry(first, out var candidateKey, out var candidateValue);
+    var comparison = Comparer.Compare(in candidateKey, in key);
+    if (comparison < 0)
+      return ~(long)(first + 1);
+    hasEntry = true;
+    foundKey = candidateKey;
+    foundValue = candidateValue;
+    return comparison == 0 ? first : ~(long)first;
+  }
+
+  /// <summary>
+  /// Returns the prefixes by position, with the chunks that hold [lower, upper] filled,
+  /// or null when the segment is too large for one array.
+  /// </summary>
+  KeyPrefix[] GetDensePrefixes(long lower, long upper)
+  {
+    var dense = Volatile.Read(ref Dense);
+    if (dense == null)
+    {
+      if (Length > Array.MaxLength)
+        return null;
+      dense = new DensePrefixes(Length);
+      dense = Interlocked.CompareExchange(ref Dense, dense, null) ?? dense;
+    }
+    var filled = dense.Filled;
+    var lastChunk = (int)(upper >> DensePrefixes.ChunkShift);
+    for (var chunk = (int)(lower >> DensePrefixes.ChunkShift); chunk <= lastChunk; ++chunk)
+    {
+      if (Volatile.Read(ref filled[chunk]) != 0)
+        continue;
+      // Readers that fill a chunk at once write the same prefixes.
+      var start = (long)chunk << DensePrefixes.ChunkShift;
+      var count = (int)Math.Min(1 << DensePrefixes.ChunkShift, Length - start);
+      ReadKeyPrefixes(start, count, dense.Prefixes.AsSpan((int)start, count));
+      Volatile.Write(ref filled[chunk], 1);
+    }
+    return dense.Prefixes;
+  }
+
+  /// <summary>
+  /// Writes the prefixes of the keys at [start, start + count) into the destination.
+  /// </summary>
+  protected virtual void ReadKeyPrefixes(long start, int count, Span<KeyPrefix> destination)
+  {
+    var provider = KeyPrefixProvider;
+    for (var i = 0; i < count; ++i)
+    {
+      var key = ReadKey(start + i, null);
+      destination[i] = provider.GetPrefix(in key);
+    }
   }
 
   public TKey[] GetFirstKeysOfEveryPart()
@@ -871,48 +1058,121 @@ public abstract class DiskSegment<TKey, TValue> : IDiskSegment<TKey, TValue>
   {
     if (TryGetDenseKeyPosition(in key, out var densePosition))
       return Math.Min(densePosition, Length - 1);
-    var sparseArrayLength = SparseArray.Count;
+    var sparse = Sparse;
+    var sparseArrayLength = sparse.Count;
+    var prefix = GetPrefix(in key);
     long lower = 0;
     long upper = Length - 1;
     if (sparseArrayLength != 0)
     {
-      (var index, var found) = SearchLastSmallerOrEqualPositionInSparseArray(in key);
+      (var index, var found) = SearchLastSmallerOrEqualPositionInSparseArray(sparse, in key, in prefix);
       if (found)
-        return SparseArray[index].Index;
+        return sparse.Positions[index];
       if (index == -1)
         return -1;
       if (index == sparseArrayLength - 1)
-        return SparseArray[index].Index;
-      lower = SparseArray[index].Index;
-      upper = SparseArray[index + 1].Index - 1;
+        return sparse.Positions[index];
+      lower = sparse.Positions[index];
+      upper = sparse.Positions[index + 1] - 1;
     }
-    var result = SearchKeys(in key, lower, upper);
+    var result = SearchWindow(in key, in prefix, lower, upper);
     return result >= 0 ? result : ~result - 1;
   }
 
   public long GetFirstGreaterOrEqualPosition(in TKey key)
+    => FindFirstGreaterOrEqualPosition(in key, false, out _, out _, out _);
+
+  public long SeekEntry(in TKey key, out TKey foundKey, out TValue foundValue)
   {
+    var position = FindFirstGreaterOrEqualPosition(in key, true, out var hasEntry, out foundKey, out foundValue);
+    if (!hasEntry && position < Length)
+      ReadEntry(position, out foundKey, out foundValue);
+    return position;
+  }
+
+  /// <summary>
+  /// Finds the first position whose key is at least the key. With readEntry, a search
+  /// that reads the record there to compare it returns it, and hasEntry is true.
+  /// </summary>
+  long FindFirstGreaterOrEqualPosition(
+      in TKey key, bool readEntry, out bool hasEntry, out TKey foundKey, out TValue foundValue)
+  {
+    hasEntry = false;
+    foundKey = default;
+    foundValue = default;
     if (TryGetDenseKeyPosition(in key, out var densePosition))
       return Math.Max(densePosition, 0);
-    var sparseArrayLength = SparseArray.Count;
+    var sparse = Sparse;
+    var sparseArrayLength = sparse.Count;
+    var prefix = GetPrefix(in key);
     long lower = 0;
     long upper = Length - 1;
     if (sparseArrayLength != 0)
     {
-      (var index, var found) = SearchFirstGreaterOrEqualPositionInSparseArray(in key);
+      (var index, var found) = SearchFirstGreaterOrEqualPositionInSparseArray(sparse, in key, in prefix);
       if (found)
-        return SparseArray[index].Index;
+        return sparse.Positions[index];
       if (index == sparseArrayLength)
         return Length;
       if (index == 0)
-        return SparseArray[index].Index;
+        return sparse.Positions[index];
       if (index > 0)
         --index;
-      lower = SparseArray[index].Index;
-      upper = SparseArray[index + 1].Index - 1;
+      lower = sparse.Positions[index];
+      upper = sparse.Positions[index + 1] - 1;
     }
-    var result = SearchKeys(in key, lower, upper);
+    var result = SearchWindow(in key, in prefix, lower, upper,
+        readEntry, ref hasEntry, ref foundKey, ref foundValue);
     return result >= 0 ? result : ~result;
+  }
+
+  /// <summary>
+  /// Estimates the position of the first key at or after a key from the sparse array, without
+  /// reading the disk: the middle of the gap between the sparse array entries around it, less
+  /// than half a sparse array step from the exact position. Without a sparse array, the
+  /// position is exact.
+  /// </summary>
+  internal long EstimateFirstGreaterOrEqualPosition(in TKey key)
+  {
+    if (TryGetDenseKeyPosition(in key, out var densePosition))
+      return Math.Max(densePosition, 0);
+    var sparse = Sparse;
+    var count = sparse.Count;
+    if (count == 0)
+      return GetFirstGreaterOrEqualPosition(in key);
+    var prefix = GetPrefix(in key);
+    var (index, found) = SearchFirstGreaterOrEqualPositionInSparseArray(sparse, in key, in prefix);
+    if (index == count)
+      return Length;
+    var position = sparse.Positions[index];
+    if (index == 0 || found)
+      return position;
+    var lower = sparse.Positions[index - 1] + 1;
+    return lower + (position - lower) / 2;
+  }
+
+  /// <summary>
+  /// A key at or a little before a position, from the sparse array without reading the disk:
+  /// the key of the last sparse array entry at or before the position. Without a sparse
+  /// array, the key at the position.
+  /// </summary>
+  internal TKey GetKeyNear(long index)
+  {
+    var entries = SparseArray;
+    var count = entries.Count;
+    if (count == 0)
+      return GetKey(index);
+    var lower = 0;
+    var upper = count - 1;
+    while (lower < upper)
+    {
+      var mid = (lower + upper + 1) >>> 1;
+      if (entries[mid].Index <= index)
+        lower = mid;
+      else
+        upper = mid - 1;
+    }
+    return entries[lower].Key;
   }
 
   public virtual void ReleaseResources()

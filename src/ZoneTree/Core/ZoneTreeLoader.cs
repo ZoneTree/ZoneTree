@@ -210,7 +210,8 @@ public sealed class ZoneTreeLoader<TKey, TValue>
     // Operation indexes are compared per key by consumers such as replication.
     // Persist the producer high-water mark before loaded segment WALs can be
     // removed or compacted, so a later write for the same key cannot restart
-    // with a lower operation index.
+    // with a lower operation index. A clean close saves it, so only a load
+    // after a crash finds a higher one in the segment WALs.
     ZoneTreeMeta.MaximumOpIndex = maximumOpIndex;
     using var metaWal = new ZoneTreeMetaWal<TKey, TValue>(Options, false);
     metaWal.SaveMetadata(
