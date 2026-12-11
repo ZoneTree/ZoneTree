@@ -227,7 +227,7 @@ public sealed partial class ZoneTree<TKey, TValue>
     var count = run.Count - start;
     // Parts hold the record counts the disk segment options give parts, so a later merge reuses
     // them: it rewrites a part of MinimumRecordCount records or fewer. Smaller parts would make
-    // every merge after the ingest rewrite them. Each part is written on its own thread.
+    // every merge after the ingest rewrite them. The parts are written in parallel.
     var minimumPartLength = Options.DiskSegmentOptions.MinimumRecordCount;
     var maximumPartLength = Options.DiskSegmentOptions.MaximumRecordCount;
     if (count < 2L * (minimumPartLength + 1))
@@ -240,8 +240,13 @@ public sealed partial class ZoneTree<TKey, TValue>
     int[] bounds;
     if (fewestPartCount <= mostPartCount)
     {
-      // Parts of equal length, one per processor where the lengths allow it.
-      partCount = Math.Clamp(Environment.ProcessorCount, fewestPartCount, mostPartCount);
+      // Parts of equal length, as short as a reused part may be. A merge that rewrites a part
+      // carries its last records, fewer than MinimumRecordCount, into the next part, and cuts a
+      // part that grows past MaximumRecordCount in its middle. A next part with room for them
+      // ends the rewrite at its end; one without room shifts the records of every later part,
+      // so after an ingest of parts of MaximumRecordCount records, the first merge would rewrite
+      // every part after the first one it touched. The count no longer depends on the machine.
+      partCount = mostPartCount;
       bounds = new int[partCount + 1];
       for (var i = 0; i <= partCount; ++i)
         bounds[i] = start + (int)((long)count * i / partCount);
