@@ -1,0 +1,154 @@
+---
+title: Transactions and Storage
+description: How ZoneTree.Sql runs transactions with optimistic MVCC. Isolation levels, conflicts and retries, one-writer mode, statement atomicity, commit durability, storage layouts, read-only access, checkpoints, and backups.
+---
+
+<SectionHeader
+  class="zt-guide-intro"
+  eyebrow="ZONETREE.SQL / RELIABILITY"
+  title="Transactions, durability, and storage"
+  titleTag="h1"
+  titleId="sql-transactions-title"
+  subtitle="Every statement runs in a transaction. Many writers commit at once, readers never wait, and each commit is serializable unless you choose snapshot isolation. You decide what a commit survives."/>
+
+<Grid columns="1" columnsMd="3" class="gap-3 zt-guide-outcomes">
+  <Panel tone="accent" variant="surface" class="p-0" bodyClass="p-4"
+    ><strong>One transactional tree</strong>
+    <p>Tables, indexes, and the catalog live in one ZoneTree, so a commit spans all of them, DDL included.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>Optimistic</strong>
+    <p>Writers do not lock each other out. A conflict fails the later commit, which you retry.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>Durable on your terms</strong>
+    <p>Survive a process crash, or a power loss, per session.</p></Panel>
+</Grid>
+
+## How statements run
+
+| SQL | Transaction |
+| --- | --- |
+| A `SELECT` outside a transaction | A read-only snapshot. It never conflicts and keeps no read set. |
+| An `INSERT`, `UPDATE`, or `DELETE` outside a transaction | A serializable transaction committed when the statement ends, and retried on conflict for up to the busy timeout. |
+| `BEGIN`, `BEGIN DEFERRED` | A serializable read-write transaction, started at its first statement. |
+| `BEGIN READ ONLY` (an extension) | A read-only snapshot for several statements. Writes fail with `ReadOnly`. |
+| `BEGIN ISOLATION LEVEL SNAPSHOT` (an extension) | A snapshot-isolation transaction. |
+| `BEGIN IMMEDIATE`, `BEGIN EXCLUSIVE` | In one-writer mode, takes the writer lock first. Otherwise the same as `BEGIN`. |
+| `COMMIT`, `END`, `ROLLBACK` | End the transaction. |
+
+DDL is transactional: `CREATE`, `ALTER`, and `DROP` in a transaction commit or roll back with its other changes.
+
+## Isolation
+
+Both levels read one consistent snapshot of the database, and neither loses a concurrent write.
+
+| Level | A commit fails when another transaction committed first a write to... | Allows |
+| --- | --- | --- |
+| `SERIALIZABLE` (default) | a row it wrote, a row it read, or any row in a range it read, rows that did not exist before included. | Nothing: committed transactions behave as if they ran one at a time. |
+| `SNAPSHOT` | a row it wrote. | Write skew: two transactions each read what the other changes, and both commit. |
+
+Serializable is the default, as in SQLite, where one writer at a time makes every schedule serializable. Snapshot isolation keeps no read set: it suits long transactions that read a lot and write little. Start it with `BEGIN ISOLATION LEVEL SNAPSHOT`, or with `IsolationLevel.Snapshot` in ADO.NET.
+
+## Conflicts and retries
+
+When a conflicting transaction commits first, the later commit fails with `ZoneTreeSqlErrorCode.Busy` and rolls back. A statement outside a transaction retries itself. A transaction you opened must run again as a whole, because the values it read have changed:
+
+```csharp
+// Native API: runs the body, commits, and retries the whole body on conflict.
+session.Execute(tx =>
+{
+    tx.Execute("UPDATE accounts SET balance = balance - ?2 WHERE id = ?1", from, amount);
+    tx.Execute("UPDATE accounts SET balance = balance + ?2 WHERE id = ?1", to, amount);
+});
+```
+
+```csharp
+// ADO.NET: retry on any transient error.
+for (var attempt = 1; ; attempt++)
+{
+    using var transaction = connection.BeginTransaction();
+    try
+    {
+        connection.Execute("UPDATE accounts SET balance = balance - @amount WHERE id = @from", new { from, amount });
+        connection.Execute("UPDATE accounts SET balance = balance + @amount WHERE id = @to", new { to, amount });
+        transaction.Commit();
+        break;
+    }
+    catch (ZoneTreeSqlException e) when (e.IsTransient && attempt < 10)
+    {
+    }
+}
+```
+
+## One writer at a time
+
+`Write Concurrency=Serialized` in the connection string, `WriteConcurrency.Serialized` in the options, or `PRAGMA write_concurrency = serialized` lets one write transaction run at a time, as in SQLite. A writer waits for the writer lock for up to the busy timeout, and then fails with `Busy` ("database is locked"). Readers still never wait. It suits code written for SQLite's locking, which waits its turn instead of retrying conflicts.
+
+## Statements, constraints, and keys
+
+- **A failed statement is undone, and only that statement.** Its transaction stays open, so you can handle the error and go on, or roll back.
+- **Foreign keys are on by default.** An immediate foreign key is checked per row. A `DEFERRABLE INITIALLY DEFERRED` key is checked at `COMMIT`, and a failed check leaves the transaction open to fix the rows.
+- **Rowids:** an `INTEGER PRIMARY KEY` takes the next rowid on insert, and concurrent inserts never conflict over ids. Rollbacks and crashes can leave gaps, as in SQLite. `AUTOINCREMENT` never reuses a rowid, even after a crash.
+
+## Durability
+
+A commit's durability follows the `synchronous` setting:
+
+| `synchronous` | A returned commit survives |
+| --- | --- |
+| `OFF` | Nothing is promised. A process crash can lose the last commits. |
+| `NORMAL` (default) | A process crash. A power loss keeps the commits up to the last sync. |
+| `FULL` | A power loss. Concurrent commits share one sync. |
+
+`OFF` is chosen when the database opens: in `ZoneTreeSqlOptions.Synchronous` or the connection string. `NORMAL` and `FULL` can change at any time, per session, with `PRAGMA synchronous` or `session.Synchronous`. Under `NORMAL`, `ZoneTreeSqlOptions.AutoSyncInterval` adds periodic syncs that bound what a power loss can take.
+
+## Storage layouts
+
+| Layout | Open with | On disk |
+| --- | --- | --- |
+| A directory | `Open("data/app")`, `Data Source=data/app` | A `LOCK` file, the tables and indexes in `data/`, and metadata in `system/` |
+| A single file | `SingleFile = true`, `Single File=True` | One file, a ZoneTree single-file container |
+| In memory | `OpenInMemory()`, `Data Source=:memory:` | Nothing: the database ends with its last connection |
+
+```csharp
+using var db = ZoneTreeSqlDatabase.Open(new ZoneTreeSqlOptions
+{
+    DataDirectory = "data/app.ztdb",
+    SingleFile = true,
+});
+```
+
+A database belongs to the process that opens it: a lock rejects a second process. Within the process, every open of a path shares one database. An in-memory database is private to its connection, or shared by name with `Data Source=name;Mode=Memory;Cache=Shared`.
+
+## Read-only access
+
+- **A read-only database:** `ReadOnly = true` in the options, or `Mode=ReadOnly`. Queries and `VACUUM INTO` run; writes fail with `ReadOnly`, and a missing database is not created.
+- **A read-only session** of a writable database: `session.ReadOnly = true`, or `PRAGMA query_only = 1`.
+- **A read-only transaction:** `BEGIN READ ONLY` reads one snapshot across several statements.
+
+## Checkpoints, VACUUM, and backups
+
+ZoneTree writes commits to its log and memory segments, and merges segments to disk in the background. You rarely need to step in:
+
+- **`db.Checkpoint()`** moves the memory segments to disk and waits for their merges.
+- **`VACUUM`** also merges the disk segments into one. Without it, they merge size-tiered in the background.
+- **`VACUUM INTO 'backups/app-2026-12-11'`** writes a compacted copy of the database, from one snapshot, to a new directory, while the database stays in use.
+- **`ztsql data/app -c .dump > app.sql`** writes the database as SQL.
+
+## Large values
+
+A TEXT or BLOB value longer than the out-of-row threshold, 4096 bytes by default, is stored in 64 KiB chunks next to its row. Scans, point reads, and updates of the other columns do not carry it, and ADO.NET's `GetStream` reads only the chunks it needs. A database opens with any threshold: a new one applies to the values written from then on.
+
+<Panel class="p-0 zt-guide-next-panel" bodyClass="p-5">
+  <strong>Make queries fast</strong>
+  <p>
+    Read plans, keep statistics, use every core, and bound the memory a
+    statement may hold.
+  </p>
+  <Flex wrap="true" class="gap-3"
+    ><BtnLink
+      href="/docs/sql/query-execution/"
+      tone="accent"
+      icon="tabler:arrow-right"
+      iconPosition="end"
+      >Query execution</BtnLink></Flex>
+</Panel>

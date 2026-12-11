@@ -1,0 +1,147 @@
+---
+title: SQL and Types
+description: The SQL ZoneTree.Sql speaks. SQLite's grammar and functions with strict types, the type system and its .NET values, how literals and date functions adapt, the SQL it covers, and how it differs from SQLite.
+---
+
+<SectionHeader
+  class="zt-guide-intro"
+  eyebrow="ZONETREE.SQL / THE LANGUAGE"
+  title="SQLite's SQL, with strict types"
+  titleTag="h1"
+  titleId="sql-language-title"
+  subtitle="ZoneTree.Sql speaks SQLite's SQL: its grammar, functions, parameter styles, and PRAGMAs. Every column has one type, and values convert only when nothing is lost."/>
+
+<AlertBox
+  class="zt-guide-callout"
+  tone="accent"
+  title="One rule decides every behavior"
+  icon="tabler:scale"
+>
+  <p>
+    Where SQLite's behavior does not come from its dynamic typing, ZoneTree.Sql
+    matches it. Where it does, ZoneTree.Sql follows SQLite's STRICT tables.
+    Where neither defines a behavior, it follows the SQL standard, with
+    PostgreSQL as the reference. SQLite's sqllogictest corpus checks the
+    result: 5,939,712 of its 5,939,794 records pass, and the other 82 are one
+    documented typing difference.
+  </p>
+</AlertBox>
+
+## Types
+
+| Type | Type names | .NET value |
+| --- | --- | --- |
+| `INTEGER` | `INTEGER`, `INT`, `BIGINT`, `SMALLINT`, `TINYINT`, `MEDIUMINT`, `INT2`, `INT8` | `long` |
+| `REAL` | `REAL`, `DOUBLE`, `DOUBLE PRECISION`, `FLOAT` | `double` |
+| `TEXT` | `TEXT`, `VARCHAR(n)`, `CHAR(n)`, `CHARACTER(n)`, `NCHAR(n)`, `NVARCHAR(n)`, `CLOB` | `string` |
+| `BLOB` | `BLOB` | `byte[]` |
+| `BOOLEAN` | `BOOLEAN`, `BOOL` | `bool` |
+| `DECIMAL` | `DECIMAL(p, s)`, `NUMERIC` | `decimal` |
+| `DATE` | `DATE` | `DateOnly` |
+| `TIME` | `TIME` | `TimeOnly` |
+| `TIMESTAMP` | `TIMESTAMP`, `DATETIME` | `DateTime` |
+| `UUID` | `UUID`, `GUID` | `Guid` |
+| `JSON` | `JSON`: text checked as JSON | `string` |
+
+An unknown type name is an error, and so is a column without a type. `VARCHAR(n)` accepts its length and ignores it, as SQLite does. `DECIMAL(p, s)` enforces its precision and scale: a stored value rounds half away from zero to `s` places, a value with more than `p - s` integer digits fails, and the column reads back with `s` places. `CAST(x AS DECIMAL(p, s))` rounds and checks the same way, so `CAST(1234.5678 AS DECIMAL(10, 2))` is `1234.57`. A `REAL` converts to `DECIMAL` through the 15 digits it shows, as PostgreSQL converts float8, so a `double` parameter of `1.005` stores as `1.01`.
+
+## Values convert without loss
+
+Literals and parameters have no type of their own: they adapt to the column or value they meet. A conversion that would lose information fails, as it does in a STRICT table:
+
+```sql
+CREATE TABLE t (n INTEGER, price DECIMAL(10, 2), day DATE);
+INSERT INTO t VALUES ('42', 19.5, '2026-03-01');   -- stores 42, 19.50 and a DATE
+SELECT count(*) FROM t WHERE n = '42';             -- 1: the literal adapts
+INSERT INTO t (n) VALUES ('abc');                  -- error: cannot convert TEXT value 'abc' to INTEGER
+```
+
+Typed values of different types do not compare silently. Numbers widen, from `INTEGER` to `DECIMAL` to `REAL`, and a `DATE` beside a `TIMESTAMP` compares as a `TIMESTAMP`. Anything else asks for a `CAST`:
+
+```sql
+SELECT * FROM a JOIN b ON a.code = b.id;                    -- error: cannot compare TEXT with INTEGER; use CAST
+SELECT * FROM a JOIN b ON CAST(a.code AS INTEGER) = b.id;   -- runs
+```
+
+Arithmetic follows the same care:
+
+- **Integer overflow is an error**, where SQLite would switch to `REAL`. Integer division truncates toward zero, and `x / 0` is NULL.
+- **`sum` of integers** is an `INTEGER` and fails on overflow; `avg` and `total` are `REAL`.
+- **Comparisons produce `BOOLEAN`.** A boolean reads as 1 or 0 through integer getters.
+- **NaN becomes NULL**, as in SQLite.
+
+## Dates and times
+
+SQLite's date and time functions are all here, with its modifiers: `date`, `time`, `datetime`, `julianday`, `unixepoch`, `strftime`, and `timediff`. They accept SQLite's text, integer, and real forms as well as `DATE`, `TIME`, and `TIMESTAMP` values, and they return text, as in SQLite. `CAST` converts ISO-8601 text to the native types.
+
+Beside a `DATE`, `TIME`, or `TIMESTAMP`, the text of `date()`, `time()`, and `datetime()`, and of `CURRENT_DATE`, `CURRENT_TIME`, and `CURRENT_TIMESTAMP`, takes the type it spells, as a literal adapts. That covers column defaults, inserts, comparisons, `BETWEEN`, `IN`, `CASE`, and `COALESCE`:
+
+```sql
+CREATE TABLE events (
+    id INTEGER PRIMARY KEY,
+    day DATE NOT NULL DEFAULT CURRENT_DATE,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE INDEX events_day ON events (day);
+
+SELECT id FROM events WHERE day >= date('now', '-7 days');   -- an index range on events_day
+SELECT date('2026-03-15', 'start of month', '+1 month', '-1 day');   -- 2026-03-31
+SELECT typeof(CURRENT_DATE), typeof(day) FROM events;      -- text, date
+```
+
+Elsewhere the text stays text, so a `TEXT` column that holds SQLite-style timestamps works as it does in SQLite. `'now'` is the time the statement started, the same for every row, so `datetime('now', '-1 day')` can bound an index range.
+
+## Text, patterns, and ordering
+
+- **Text functions count code points**, as SQLite counts characters. `||` concatenates and returns NULL when either side is NULL.
+- **`LIKE`** ignores ASCII case by default; `PRAGMA case_sensitive_like` changes that. **`GLOB`** is case-sensitive. **`REGEXP`** uses .NET's non-backtracking regular expressions, which no pattern can make run away.
+- **Collation** comes from an explicit `COLLATE`, then the column's collation, then `BINARY`. Register your own with `ZoneTreeSqlDatabase.RegisterCollation`.
+- **NULLs sort first** in ascending order and last in descending order. `NULLS FIRST` and `NULLS LAST` override that.
+
+## What the SQL covers
+
+| Area | Supported |
+| --- | --- |
+| Tables | `CREATE TABLE [IF NOT EXISTS]`, composite primary keys, `INTEGER PRIMARY KEY` rowids, `AUTOINCREMENT`, `NOT NULL`, `UNIQUE`, `DEFAULT`, `CHECK`, `COLLATE`, foreign keys with actions and `DEFERRABLE`, generated columns, `CREATE TABLE ... AS SELECT`, `ALTER TABLE` (rename the table, rename, add, and drop columns), `TEMP` tables, `DROP TABLE` |
+| Indexes | Composite, `ASC`/`DESC`, `UNIQUE`, partial (`WHERE`), on expressions, covering with `INCLUDE` (an extension), `DROP INDEX`, `REINDEX` |
+| Queries | `DISTINCT`, `GROUP BY`, `HAVING`, `ORDER BY` with `NULLS FIRST`/`LAST`, `LIMIT`/`OFFSET`; inner, left, right, full, cross, and natural joins and `USING`; scalar, `IN`, `EXISTS`, and correlated subqueries; `WITH` and `WITH RECURSIVE`; `UNION`, `INTERSECT`, `EXCEPT`; `VALUES` |
+| Window functions | All of SQLite's, with `ROWS`, `RANGE`, and `GROUPS` frames, `EXCLUDE`, and named windows; aggregate `FILTER` |
+| Changes | Multi-row `INSERT`, `INSERT ... SELECT`, `DEFAULT VALUES`, `INSERT OR REPLACE/IGNORE/ABORT/FAIL/ROLLBACK`, `REPLACE`, upserts with `ON CONFLICT ... DO NOTHING` or `DO UPDATE`, `UPDATE ... FROM`, `RETURNING` |
+| Views and triggers | `CREATE VIEW`; triggers `BEFORE`, `AFTER`, and `INSTEAD OF`, `FOR EACH ROW`, with `WHEN` |
+| Functions | SQLite's core, math, date and time, and aggregate functions; JSON functions with `->` and `->>`; table-valued `json_each`, `json_tree`, and `generate_series`; `REGEXP`; your own scalar, aggregate, and window functions |
+| Transactions | `BEGIN [DEFERRED / IMMEDIATE / EXCLUSIVE]`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `ROLLBACK TO`, and the extensions `BEGIN READ ONLY` and `BEGIN ISOLATION LEVEL SNAPSHOT` |
+| Administration | `EXPLAIN`, `EXPLAIN QUERY PLAN`, `EXPLAIN ANALYZE`, `ANALYZE`, `VACUUM`, `VACUUM INTO`, the `sqlite_schema` view, and PRAGMAs |
+
+The PRAGMAs: `table_info`, `table_xinfo`, `table_list`, `index_list`, `index_info`, `index_xinfo`, `foreign_key_list`, `foreign_key_check`, `foreign_keys`, `defer_foreign_keys`, `integrity_check`, `quick_check`, `synchronous`, `busy_timeout`, `case_sensitive_like`, `query_only`, `user_version`, `application_id`, `schema_version`, `encoding`, and the extensions `write_concurrency` and `query_memory_limit`. PRAGMAs for SQLite's pages, caches, and files, such as `journal_mode`, `page_size`, `cache_size`, and `optimize`, are accepted for compatibility and change nothing: ZoneTree manages its own caches and files.
+
+## Differences from SQLite
+
+The main differences are below. [differences.md](https://github.com/ZoneTree/ZoneTree.Sql/blob/main/docs/differences.md) lists every one, each with a test.
+
+| Behavior | SQLite | ZoneTree.Sql |
+| --- | --- | --- |
+| Column types | Any value in any column | One type per column, as in `STRICT` tables |
+| `text_column = integer_column` | Compares by affinity | An error that suggests a `CAST` |
+| Integer overflow | The result becomes `REAL` | An error: `integer overflow` |
+| `COALESCE`, `CASE`, `IIF` results | The type of the value chosen | The common type of the arguments, as in PostgreSQL |
+| `DECIMAL(p, s)` | Precision and scale ignored | Enforced, as PostgreSQL's `numeric(p, s)` |
+| Foreign keys | Off unless enabled | On by default |
+| A subquery in `UPDATE` that reads the updated table | Sees the rows updated before it | Sees the table as the statement began, as in PostgreSQL |
+| An interrupted `INSERT`, `UPDATE`, or `DELETE` in a transaction | Rolls the whole transaction back | Undoes the statement only; the transaction stays open |
+| Generated `VIRTUAL` columns | Computed on read | Computed on write and stored |
+| A database | One file in SQLite's format | A directory, or one file with `Single File=True`. SQLite cannot open it. |
+| `sqlite_version()` | The SQLite library's version | `3.46.0`, the SQLite feature level ZoneTree.Sql speaks. `zonetree_sql_version()` returns its own version. |
+
+<Panel class="p-0 zt-guide-next-panel" bodyClass="p-5">
+  <strong>Transactions next</strong>
+  <p>
+    Every statement runs in a transaction: on its own, or in one you open. See
+    how isolation, conflicts, and durability work.
+  </p>
+  <Flex wrap="true" class="gap-3"
+    ><BtnLink
+      href="/docs/sql/transactions-and-storage/"
+      tone="accent"
+      icon="tabler:arrow-right"
+      iconPosition="end"
+      >Transactions and storage</BtnLink></Flex>
+</Panel>

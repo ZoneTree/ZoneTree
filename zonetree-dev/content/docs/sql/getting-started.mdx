@@ -1,0 +1,201 @@
+---
+title: Getting Started with ZoneTree.Sql
+description: Create a C# console app with an embedded ZoneTree.Sql database. Create a table, upsert rows, run a prepared query, then read the same data with Dapper and the ztsql shell.
+nav:
+  title: Getting Started
+---
+
+<SectionHeader
+  class="zt-guide-intro"
+  eyebrow="ZONETREE.SQL / GETTING STARTED"
+  title="Your first SQL database"
+  titleTag="h1"
+  titleId="sql-getting-started-title"
+  subtitle="Build a small C# application that creates a table, writes rows, and queries them. Then read the same database with Dapper and look inside it with the ztsql shell."/>
+
+<Grid columns="1" columnsMd="3" class="gap-3 zt-guide-outcomes">
+  <Panel tone="accent" variant="surface" class="p-0" bodyClass="p-4"
+    ><strong>One package</strong>
+    <p>ZoneTree.Sql runs inside your .NET process and brings ZoneTree with it.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>One directory</strong>
+    <p>A database is a directory. A single file is an option.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>SQLite's SQL</strong>
+    <p>With strict types and serializable transactions.</p></Panel>
+</Grid>
+
+## 1. Create a console app
+
+You need the .NET 10 or .NET 11 SDK. From a terminal, create a project and add the package:
+
+```sh
+dotnet new console -n SqlQuickstart
+cd SqlQuickstart
+dotnet add package ZoneTree.Sql
+```
+
+## 2. Replace Program.cs
+
+Paste this complete program into `Program.cs`:
+
+```csharp
+using ZoneTree.Sql;
+
+using var db = ZoneTreeSqlDatabase.Open("data/shop");
+using var session = db.OpenSession();
+
+session.Execute("""
+    CREATE TABLE IF NOT EXISTS products (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        price DECIMAL(10, 2) NOT NULL,
+        added TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+    """);
+
+// An upsert keeps the example repeatable: a second run updates the same rows.
+using (var upsert = session.Prepare("""
+    INSERT INTO products (name, price) VALUES (?1, ?2)
+    ON CONFLICT (name) DO UPDATE SET price = excluded.price
+    """))
+{
+    foreach (var (name, price) in new[] { ("Keyboard", 49.90m), ("Mouse", 19.50m), ("Monitor", 189.00m) })
+    {
+        upsert.Bind(1, name);
+        upsert.Bind(2, price);
+        upsert.Execute();
+    }
+}
+
+var count = (long)session.ExecuteScalar("SELECT count(*) FROM products");
+Console.WriteLine($"{count} products");
+
+using var query = session.Prepare("SELECT name, price FROM products WHERE price < ?1 ORDER BY price");
+query.Bind(1, 100m);
+while (query.Step())
+    Console.WriteLine($"{query.GetString(0),-10} {query.GetDecimal(1)}");
+```
+
+<AlertBox
+  class="zt-guide-callout"
+  tone="accent"
+  title="One database, many sessions"
+  icon="tabler:database"
+>
+  <p>
+    <code>ZoneTreeSqlDatabase.Open</code> opens the database in a directory,
+    creating it when the directory is new. A session is a connection: it holds
+    transaction state and settings. Open one session per thread, and dispose
+    the database when the application closes.
+  </p>
+</AlertBox>
+
+## 3. Run it
+
+```sh
+dotnet run
+```
+
+The output is the same on every run:
+
+<div class="zt-guide-output">
+```text
+3 products
+Mouse      19.50
+Keyboard   49.90
+```
+</div>
+
+Here is what the program does:
+
+| SQL or API | What happens |
+| --- | --- |
+| `CREATE TABLE IF NOT EXISTS` | Creates the table on the first run. `INTEGER PRIMARY KEY` is the rowid, assigned on insert. |
+| `DECIMAL(10, 2)` | Stores exact decimals with two places, so `19.5` reads back as `19.50`. |
+| `DEFAULT CURRENT_TIMESTAMP` | Fills `added` with the time of the insert, as a `TIMESTAMP`. |
+| `ON CONFLICT (name) DO UPDATE` | An upsert. A repeated name updates its row instead of failing the `UNIQUE` constraint. |
+| `Prepare`, `Bind`, `Execute` | Plans the statement once. Each bind and execute runs it again with the same plan. Parameters count from 1. |
+| `Step`, `GetString`, `GetDecimal` | `Step` moves to the next row. The getters read the current row's columns, counted from 0. |
+
+## 4. Read it with Dapper
+
+ADO.NET code and Dapper work with `ZoneTreeSqlConnection`. Add Dapper:
+
+```sh
+dotnet add package Dapper
+```
+
+Then replace `Program.cs`:
+
+```csharp
+using Dapper;
+using ZoneTree.Sql;
+
+using var connection = new ZoneTreeSqlConnection("Data Source=data/shop");
+
+foreach (var product in connection.Query<Product>("SELECT name, price FROM products ORDER BY name"))
+    Console.WriteLine($"{product.Name}: {product.Price}");
+
+record Product(string Name, decimal Price);
+```
+
+Run it from the same project directory. It prints the three products in name order: Keyboard, Monitor, then Mouse.
+
+## 5. Look inside with ztsql
+
+`ztsql` is the shell for ZoneTree.Sql databases. Install it as a .NET tool, then point it at the database directory:
+
+```sh
+dotnet tool install -g ZoneTree.Sql.Cli
+ztsql data/shop "SELECT name, price, typeof(added) FROM products ORDER BY price"
+```
+
+<div class="zt-guide-output">
+```text
+╭──────────┬────────────────┬───────────────╮
+│ name     │          price │ typeof(added) │
+│ text     │ decimal(10, 2) │ text          │
+├──────────┼────────────────┼───────────────┤
+│ Mouse    │          19.50 │ timestamp     │
+│ Keyboard │          49.90 │ timestamp     │
+│ Monitor  │         189.00 │ timestamp     │
+╰──────────┴────────────────┴───────────────╯
+```
+</div>
+
+Every column has one type, shown under its name. `ztsql data/shop` without SQL starts an interactive shell; `.describe products` shows the table's columns, keys, and indexes.
+
+<AlertBox
+  class="zt-guide-callout"
+  tone="info"
+  title="One process opens a database"
+  icon="tabler:lock"
+>
+  <p>
+    A database belongs to the process that opens it: a lock rejects a second
+    process until the first closes it. Inside one process, every open of the
+    same path shares one database.
+  </p>
+</AlertBox>
+
+## Further reading
+
+Continue with the API you will use, or [browse the ZoneTree.Sql overview](index.mdx).
+
+<Grid columns="1" columnsMd="2" class="gap-4 zt-guide-next">
+  <DocCard
+    number="NEXT / NATIVE API"
+    title="Sessions and statements"
+    summary="Prepare statements, bind parameters, read typed values without allocations, and run transactions that retry their conflicts."
+    href="/docs/sql/native-api/"
+    icon="tabler:code"
+    label="The native API"/>
+  <DocCard
+    number="NEXT / ADO.NET"
+    title="Connections and Dapper"
+    summary="Set connection string keys, read typed values and streams, and use transactions, batches, and data sources."
+    href="/docs/sql/ado-net/"
+    icon="tabler:plug-connected"
+    label="ADO.NET and Dapper"/>
+</Grid>

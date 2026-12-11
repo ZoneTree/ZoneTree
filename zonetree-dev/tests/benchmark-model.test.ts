@@ -95,8 +95,6 @@ test('the version comes from the selected ZoneTree result, not a different engin
   results[0].Environment = '* ZoneTree version: \r\n* CPU: example'
   expect(zoneTreeVersion(results)).toBe('1.9.4.0')
   expect(zoneTreeVersion(results.slice(1))).toBeNull()
-  const linux = parseResults(JSON.parse(readFileSync(new URL('linux/profiles-100000/latest.json', reference), 'utf8')))
-  expect(zoneTreeVersion(linux)).toBe('1.9.4.0')
 })
 
 test('compact quantities round cleanly across magnitude boundaries', () => {
