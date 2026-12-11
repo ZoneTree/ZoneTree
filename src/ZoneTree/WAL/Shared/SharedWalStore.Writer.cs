@@ -243,12 +243,20 @@ internal sealed partial class SharedWalStore<TKey, TValue>
           if (covered < target)
             throw new InvalidOperationException("A shared WAL sync overtook its queued writes.");
         }
+        // Names go first: each chunk's checkpoint, which its sync below writes, then tells
+        // a later open that its name is on disk too. Recovery takes a name without its
+        // content, as it takes the content without a sync. Rotation during this sync can
+        // create further chunks: they stay unmarked, so the next sync persists their names.
+        if (Array.Exists(chunks, chunk => !chunk.NameSynced))
+        {
+          Files.SyncDirectory(DirectoryPath);
+          foreach (var chunk in chunks)
+            chunk.NameSynced = true;
+        }
         // Chunk rotation never waits here. All preceding chunks are made
         // durable before acknowledging a prefix in a later physical file.
-        var syncNames = false;
         foreach (var chunk in chunks)
         {
-          syncNames |= !chunk.NameSynced;
           lock (chunk.StreamLock)
           {
             if (chunk.DurableSeal)
@@ -281,15 +289,6 @@ internal sealed partial class SharedWalStore<TKey, TValue>
           // A seal appended during fsync still needs a later main-file sync.
           if (chunk.Sealed)
             CloseInactiveChunk(chunk);
-        }
-        if (syncNames)
-        {
-          // Fsync each captured chunk's contents before publishing its name.
-          // Rotation during this sync can create further chunks: leave those
-          // unmarked so the next sync also persists their namespace changes.
-          Files.SyncDirectory(DirectoryPath);
-          foreach (var chunk in chunks)
-            chunk.NameSynced = true;
         }
         ThrowIfFailed();
         SyncGroup.SyncedCount = covered;

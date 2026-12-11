@@ -425,6 +425,9 @@ public sealed class MutableSegment<TKey, TValue> : IMutableSegment<TKey, TValue>
     throw new NotSupportedException("BPlusTree Indexed Reader is not supported.");
   }
 
+  public long SampleRecords(in TKey lower, in TKey upper, int maximumSamples, IList<TKey> keys, IList<long> records)
+      => BPlusTree.SampleRecords(in lower, in upper, maximumSamples, keys, records);
+
   public ISeekableIterator<TKey, TValue> GetSeekableIterator(bool contributeToTheBlockCache)
   {
     return IsFullyFrozen ?

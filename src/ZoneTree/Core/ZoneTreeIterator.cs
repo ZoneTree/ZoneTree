@@ -142,6 +142,11 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
     DoesRequireRefresh = true;
   }
 
+  /// <summary>
+  /// Makes the next read refresh the segments, as a move of the mutable segment does.
+  /// </summary>
+  internal void RequireRefresh() => DoesRequireRefresh = true;
+
   public bool Next()
   {
     if (DoesRequireRefresh)

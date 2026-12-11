@@ -128,7 +128,7 @@ tree.Upsert(42, "A new value");
 
 Here `100_000` is an example memory-batch size for string values. Tune it to the actual record sizes and workload. The maintainer is caller-owned, and disposing it waits for the background merge threads it tracks.
 
-Bottom merging has its own explicit entry point, `maintainer.StartBottomSegmentsMerge()`. Choose when and how much bottom data to compact as part of your maintenance policy. Applications can also coordinate maintenance directly through `tree.Maintenance`.
+The maintainer merges bottom segments size-tiered after merges end (`MinimumBottomSegmentsToMerge`, default 4, and `BottomSegmentsSizeRatio`, default 2), so their number stays logarithmic in the record count. `maintainer.StartBottomSegmentsMerge()` merges a chosen range, and `MergeAllBottomSegments()` merges the whole layer and waits. Applications can also coordinate maintenance directly through `tree.Maintenance`.
 
 Watch read-only segment accumulation alongside merge duration and write rate. A growing queue means frozen memory is arriving faster than maintenance is clearing it. Budget compaction resources and record limits together; the mutable-segment limit alone does not cap the tree's total memory use.
 

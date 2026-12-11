@@ -85,7 +85,7 @@ The exact count controls and their validation rules are in [disk segment tuning]
 
 ## Account for the whole lifecycle
 
-After a normal merge, output larger than `DiskSegmentMaxItemCount` moves to the bottom layer. This gives later normal merges a fresh current disk slot; it shifts work to another layer rather than eliminating future work. Bottom merges are an explicit maintenance choice.
+After a normal merge, output larger than `DiskSegmentMaxItemCount` moves to the bottom layer. This gives later normal merges a fresh current disk slot; it shifts work to another layer rather than eliminating future work. The maintainer merges the bottom layer size-tiered, which rewrites each record a logarithmic number of times; `MinimumBottomSegmentsToMerge` and `BottomSegmentsSizeRatio` trade that rewriting against the number of bottom segments that reads consult.
 
 Measure request latency, normal and bottom-merge durations, bytes written, and read-layer fan-in over a representative run. Creating a live backup can add copying work, while retained readers or backups can delay deletion of old files without implying those files were rewritten again.
 

@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using ZoneTree.Comparers;
 using ZoneTree.Exceptions;
+using ZoneTree.Segments.InMemory;
 using ZoneTree.Transactional.Conflicts;
 using ZoneTree.Transactional.Versioning;
 
@@ -81,7 +82,25 @@ internal sealed class MvccTransaction<TKey, TValue> :
 
   public TransactionEntry Entry { get; }
 
-  public bool HasWrites => WrittenKeys != null;
+  public bool HasWrites => WrittenKeys != null || IngestSegment != null;
+
+  /// <summary>
+  /// True once a write went through the storage tree and its write ahead log.
+  /// </summary>
+  internal bool HasLoggedWrites => WrittenKeys != null;
+
+  /// <summary>
+  /// The segment that takes the writes after <see cref="EnableIngest"/>, or null. It holds versions
+  /// only: the status record goes through the write ahead log, which the commit syncs before the merged
+  /// disk segment holds the versions. Set under <see cref="WriteSetLock"/>; it stays until the end of
+  /// the transaction.
+  /// </summary>
+  internal volatile IngestSegment<VersionedKey<TKey>, VersionedValue<TValue>> IngestSegment;
+
+  /// <summary>
+  /// The disk segment made from <see cref="IngestSegment"/> for the commit, or null.
+  /// </summary>
+  internal MvccZoneTree<TKey, TValue>.PreparedIngest PreparedIngest;
 
   /// <summary>
   /// True if the commit validates every read.
@@ -202,6 +221,13 @@ internal sealed class MvccTransaction<TKey, TValue> :
     }
     try
     {
+      // The ingest segment holds the written keys, and the status record.
+      var ingestSegment = IngestSegment;
+      if (ingestSegment != null)
+      {
+        ingestSegment.Upsert(VersionedKey<TKey>.Data(in key, TransactionId), in value);
+        return null;
+      }
       lock (WriteSetLock)
       {
         if (WrittenKeys == null)
@@ -339,21 +365,27 @@ internal sealed class MvccTransaction<TKey, TValue> :
       }
       try
       {
-        lock (WriteSetLock)
+        var ingestSegment = IngestSegment;
+        if (ingestSegment != null)
+          ingestSegment.UpsertMany(versionedKeys.AsSpan(0, count), versionedValues.AsSpan(0, count));
+        else
         {
-          if (WrittenKeys == null)
+          lock (WriteSetLock)
           {
-            WrittenKeys = new KeyList<TKey>(Tree.KeyComparer);
-            Tree.OnFirstWrite(this);
-            IsStatusStored = true;
+            if (WrittenKeys == null)
+            {
+              WrittenKeys = new KeyList<TKey>(Tree.KeyComparer);
+              Tree.OnFirstWrite(this);
+              IsStatusStored = true;
+            }
+            // A version without its status record would look committed after a crash.
+            else if (!IsStatusStored)
+              throw new TransactionAbortedException(TransactionId);
+            for (var i = 0; i < count; ++i)
+              WrittenKeys.Add(keys[i]);
           }
-          // A version without its status record would look committed after a crash.
-          else if (!IsStatusStored)
-            throw new TransactionAbortedException(TransactionId);
-          for (var i = 0; i < count; ++i)
-            WrittenKeys.Add(keys[i]);
+          Tree.Storage.UpsertMany(versionedKeys.AsSpan(0, count), versionedValues.AsSpan(0, count));
         }
-        Tree.Storage.UpsertMany(versionedKeys.AsSpan(0, count), versionedValues.AsSpan(0, count));
       }
       catch (Exception e)
       {
@@ -377,6 +409,70 @@ internal sealed class MvccTransaction<TKey, TValue> :
     // As for a single write, the storage tree can keep versions its WAL never recorded.
     Rollback();
     ExceptionDispatchInfo.Throw(failure);
+  }
+
+  public bool EnableIngest()
+  {
+    BeginOperation();
+    try
+    {
+      if (!Tree.CanIngest || HasFailedWrite)
+        return false;
+      lock (WriteSetLock)
+      {
+        if (IngestSegment != null)
+          return true;
+        // A transaction whose status record failed to store cannot commit anyway.
+        if (WrittenKeys != null && !IsStatusStored)
+          return false;
+        // The pending status goes through the write ahead log, as for a first write. The commit syncs
+        // the log before the disk segment holds the versions, so until the commit record deletes the
+        // status, a crash leaves them rolled back. Kept out of the ingested records, it does not make
+        // the merge rewrite the first part of the disk segment, where status records sort.
+        if (WrittenKeys == null)
+        {
+          WrittenKeys = new KeyList<TKey>(Tree.KeyComparer);
+          Tree.OnFirstWrite(this);
+          IsStatusStored = true;
+        }
+        IngestSegment = Tree.AddIngestSegment();
+        return true;
+      }
+    }
+    finally
+    {
+      EndOperation();
+    }
+  }
+
+  /// <summary>
+  /// Writes the records of the ingest segment through the storage tree and its write ahead log, as the
+  /// writes would have gone without the segment, after the status record that <see cref="EnableIngest"/>
+  /// stored. Called by the commit, after the operations stopped, when the segment cannot be ingested.
+  /// The caller removes the segment afterward.
+  /// </summary>
+  internal void WriteIngestedRecordsToStorage(
+      VersionedKey<TKey>[] keys, VersionedValue<TValue>[] values, int count)
+  {
+    const int batchSize = 4096;
+    var batchKeys = new VersionedKey<TKey>[Math.Min(batchSize, count)];
+    var batchValues = new VersionedValue<TValue>[batchKeys.Length];
+    var length = 0;
+    for (var i = 0; i < count; ++i)
+    {
+      if (keys[i].Kind != VersionedKeyKind.Data)
+        continue;
+      WrittenKeys.Add(keys[i].Key);
+      batchKeys[length] = keys[i];
+      batchValues[length++] = values[i];
+      if (length == batchKeys.Length)
+      {
+        Tree.Storage.UpsertMany(batchKeys, batchValues);
+        length = 0;
+      }
+    }
+    if (length > 0)
+      Tree.Storage.UpsertMany(batchKeys.AsSpan(0, length), batchValues.AsSpan(0, length));
   }
 
   /// <summary>
@@ -407,10 +503,13 @@ internal sealed class MvccTransaction<TKey, TValue> :
   /// Checks the transaction against the commits after its snapshot.
   /// Called by the tree under its commit lock, after the operations stopped.
   /// </summary>
-  internal bool ConflictsWith(ConflictIndex<TKey> conflictIndex)
+  internal bool ConflictsWith(ConflictIndex<TKey> conflictIndex, TKey[] writtenKeys)
   {
-    if (conflictIndex.HasCommitAfter(WrittenKeys.Items, SnapshotTimestamp))
-      return true;
+    foreach (var key in writtenKeys)
+    {
+      if (conflictIndex.HasCommitAfter(in key, SnapshotTimestamp))
+        return true;
+    }
     if (ReadKeys != null && conflictIndex.HasCommitAfter(ReadKeys.Items, SnapshotTimestamp))
       return true;
     return ReadRanges != null &&
@@ -422,7 +521,39 @@ internal sealed class MvccTransaction<TKey, TValue> :
     return WrittenKeys.ToDistinctArray();
   }
 
-  internal List<TKey> WrittenKeysForRollback => WrittenKeys.Items;
+  /// <summary>
+  /// The distinct keys the commit writes, ascending: the logged ones and the ingested ones.
+  /// </summary>
+  internal TKey[] GetCommitKeys()
+  {
+    var ingested = PreparedIngest?.Keys;
+    if (ingested == null)
+      return GetWrittenKeys();
+    if (WrittenKeys == null)
+      return ingested;
+    var logged = GetWrittenKeys();
+    var comparer = Tree.KeyComparer;
+    var merged = new TKey[logged.Length + ingested.Length];
+    int i = 0, j = 0, n = 0;
+    while (i < logged.Length && j < ingested.Length)
+    {
+      var order = comparer.Compare(logged[i], ingested[j]);
+      if (order <= 0)
+      {
+        merged[n++] = logged[i++];
+        if (order == 0)
+          ++j;
+      }
+      else
+        merged[n++] = ingested[j++];
+    }
+    while (i < logged.Length)
+      merged[n++] = logged[i++];
+    while (j < ingested.Length)
+      merged[n++] = ingested[j++];
+    Array.Resize(ref merged, n);
+    return merged;
+  }
 
   public void Commit()
   {
@@ -434,12 +565,21 @@ internal sealed class MvccTransaction<TKey, TValue> :
   {
     BeginEnd();
     Task<bool> commit;
-    lock (Tree.CommitGate)
+    try
     {
-      if (!CanStartCommit())
-        return false;
-      ReleaseReaders();
-      commit = StartCommit(false);
+      PrepareIngestOwned();
+      lock (Tree.CommitGate)
+      {
+        if (!CanStartCommit())
+          return false;
+        ReleaseReaders();
+        commit = StartCommit(false);
+      }
+    }
+    finally
+    {
+      // The commit attached the merged segment by now, or failed.
+      Tree.ReleaseIngest(this);
     }
     // Waiting on the task itself needs no thread pool thread:
     // the commit sync thread completes a pending commit.
@@ -458,6 +598,26 @@ internal sealed class MvccTransaction<TKey, TValue> :
       ThrowEnding();
     }
     StopOperations();
+  }
+
+  /// <summary>
+  /// Merges the ingest segment of a commit into a new disk segment, or writes it through the write ahead
+  /// log, before the commit gate: other commits need not wait for it. The operations stopped, so the
+  /// segment holds still. A failure rolls the transaction back.
+  /// </summary>
+  void PrepareIngestOwned()
+  {
+    if (IngestSegment == null || HasFailedWrite || hasConflict)
+      return;
+    try
+    {
+      Tree.PrepareIngest(this);
+    }
+    catch
+    {
+      RollbackOwned();
+      throw;
+    }
   }
 
   /// <summary>
@@ -538,12 +698,20 @@ internal sealed class MvccTransaction<TKey, TValue> :
     try
     {
       BeginEnd();
-      lock (Tree.CommitGate)
+      try
       {
-        if (!CanStartCommit())
-          return Task.FromResult(false);
-        ReleaseReaders();
-        commit = StartCommit(true);
+        PrepareIngestOwned();
+        lock (Tree.CommitGate)
+        {
+          if (!CanStartCommit())
+            return Task.FromResult(false);
+          ReleaseReaders();
+          commit = StartCommit(true);
+        }
+      }
+      finally
+      {
+        Tree.ReleaseIngest(this);
       }
     }
     catch (Exception e)

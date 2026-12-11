@@ -120,6 +120,26 @@ public sealed class ReadOnlySegment<TKey, TValue> : IReadOnlySegment<TKey, TValu
     WriteAheadLog?.Dispose();
   }
 
+  /// <summary>Counts the records of the range exactly, by position, and samples keys at evenly spaced positions.</summary>
+  public long SampleRecords(in TKey lower, in TKey upper, int maximumSamples, IList<TKey> keys, IList<long> records)
+  {
+    var first = GetFirstGreaterOrEqualPosition(in lower);
+    var count = GetFirstGreaterOrEqualPosition(in upper) - first;
+    if (count <= 0)
+      return 0;
+    if (keys != null && maximumSamples > 0)
+    {
+      var samples = (int)Math.Min(count, maximumSamples);
+      for (var j = 0; j < samples; ++j)
+      {
+        var position = first + count * j / samples;
+        keys.Add(SortedKeys[(int)position]);
+        records.Add(first + count * (j + 1) / samples - position);
+      }
+    }
+    return count;
+  }
+
   public bool IsBeginningOfAPart(long index) => false;
 
   public bool IsEndOfAPart(long index) => false;
