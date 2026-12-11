@@ -292,8 +292,37 @@ public sealed class ZoneTreeLoader<TKey, TValue>
     BottomSegments = segments.Select(x => map[x]).ToArray();
   }
 
+  /// <summary>
+  /// The highest segment id in the names of the files of the data directory. A crash can leave the
+  /// files of a segment that no metadata refers to, such as the output of an unfinished merge; a new
+  /// segment with its id would write into them.
+  /// </summary>
+  long ReadMaximumSegmentIdOfFiles()
+  {
+    var deviceManager = Options.RandomAccessDeviceManager;
+    var directory = Path.GetDirectoryName(deviceManager.GetFilePath(0, ".json"));
+    var files = deviceManager.FileStreamProvider;
+    if (string.IsNullOrEmpty(directory) || !files.DirectoryExists(directory))
+      return 0;
+    long maximumId = 0;
+    foreach (var path in files.GetFiles(directory))
+    {
+      var name = Path.GetFileName(path);
+      var digits = 0;
+      while (digits < name.Length && name[digits] >= '0' && name[digits] <= '9')
+        ++digits;
+      if (digits == 0 || digits == name.Length || name[digits] != '.')
+        continue;
+      if (long.TryParse(name.AsSpan(0, digits), System.Globalization.NumberStyles.None,
+          System.Globalization.CultureInfo.InvariantCulture, out var id))
+        maximumId = Math.Max(maximumId, id);
+    }
+    return maximumId;
+  }
+
   void SetMaximumId()
   {
+    SetMaximumSegmentId(ReadMaximumSegmentIdOfFiles());
     SetMaximumSegmentId(ZoneTreeMeta.MutableSegment);
     SetMaximumSegmentId(ZoneTreeMeta.DiskSegment);
     SetMaximumSegmentId(MultiPartDiskSegment<TKey, TValue>
@@ -301,12 +330,15 @@ public sealed class ZoneTreeLoader<TKey, TValue>
     var ros = ZoneTreeMeta.ReadOnlySegments;
     var maximumId = ros.Count > 0 ? ros[0] : 0;
     SetMaximumSegmentId(maximumId);
-    var bs = ZoneTreeMeta.BottomSegments;
-    maximumId = bs.Count > 0 ? bs.Max() : 0;
-    SetMaximumSegmentId(maximumId);
-    if (maximumId > 0)
+    // Merges of the disk segment and of the bottom segments, and ingested segments, take ids at the
+    // same time, so the parts of an older bottom segment can have higher ids than a newer one:
+    // every bottom segment's parts are read.
+    foreach (var bottomSegmentId in ZoneTreeMeta.BottomSegments)
+    {
+      SetMaximumSegmentId(bottomSegmentId);
       SetMaximumSegmentId(MultiPartDiskSegment<TKey, TValue>
-          .ReadMaximumSegmentId(maximumId, Options.RandomAccessDeviceManager));
+          .ReadMaximumSegmentId(bottomSegmentId, Options.RandomAccessDeviceManager));
+    }
   }
 
   /// <summary>
