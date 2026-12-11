@@ -55,8 +55,9 @@ public sealed class SingleFileContainerTests
     var syncs = image.SyncCount;
     using var reopened = Open(image);
     Assert.That(reopened.ReadAllBytes("a"), Is.EqualTo(Pattern(5000, 1)));
-    Assert.That(image.SyncCount, Is.EqualTo(syncs), "a clean open writes nothing");
-    Assert.That(image.WriteCount, Is.Zero);
+    // A writable open syncs once, since what it read may be only in the page cache, and writes nothing.
+    Assert.That(image.SyncCount, Is.EqualTo(syncs + 1));
+    Assert.That(image.WriteCount, Is.Zero, "a clean open writes nothing");
   }
 
   [Test]
@@ -69,7 +70,8 @@ public sealed class SingleFileContainerTests
     using (var reopened = Open(image))
       Assert.That(reopened.ReadAllBytes("a"), Is.EqualTo(Pattern(5000, 1)));
     Assert.That(image.WriteCount, Is.Zero);
-    Assert.That(image.SyncCount, Is.Zero);
+    // The one sync of the open.
+    Assert.That(image.SyncCount, Is.EqualTo(1));
   }
 
   [Test]

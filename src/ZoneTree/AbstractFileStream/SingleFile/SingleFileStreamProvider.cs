@@ -334,12 +334,15 @@ public sealed class SingleFileStreamProvider : IFileStreamProvider, IDisposable
       SessionStartSequence = LastSequence;
       return;
     }
+    // Everything this open read may be only in the page cache, after a crash of the process: the header of a
+    // checkpoint whose durable write never returned, the records of a close whose durable write never returned, and
+    // the bytes the claims matched. The session's own durable writes cover only what it writes, so one
+    // sync makes all of it durable before the session builds on it. It costs little when nothing is dirty.
+    Device.Sync();
     if (recover)
     {
-      // The records and the bytes the claims matched may be only in the page cache, after a crash of the process.
-      // One sync makes all of them durable, and the checkpoint below turns every verified length into a trusted
-      // one, so later sessions never verify these claims again and never build on records that are not durable.
-      Device.Sync();
+      // The checkpoint below turns every verified length into a trusted one, so later sessions never verify these
+      // claims again.
       foreach (var file in Mirror.Files.Values)
       {
         file.Base = lengths[file.Id];

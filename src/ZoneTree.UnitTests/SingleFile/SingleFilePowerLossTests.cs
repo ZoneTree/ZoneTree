@@ -451,6 +451,61 @@ public sealed class SingleFilePowerLossTests
     }
   }
 
+  [TestCase("whole")]
+  [TestCase("range")]
+  [TestCase("plain")]
+  public void ASessionAfterAProcessCrashBuildsOnlyOnDurableState(string mode)
+  {
+    Mode = mode;
+    // The process dies before each durable change: the bytes it was making durable, a close's records or a
+    // checkpoint's header, are in the page cache only.
+    var images = new List<PowerLossContainerDevice>();
+    void Capture(PowerLossContainerDevice d) => images.Add(d.SimulateProcessCrash());
+
+    // The close of the first session settles the claim of its file.
+    var device = SingleFileTestOptions.Device(mode);
+    var provider = Open(device);
+    Fill(provider, "a", 1, 30, 1);
+    device.BeforeDurableChange = Capture;
+    provider.Dispose();
+    device.BeforeDurableChange = null;
+
+    // The second session has no claims when it checkpoints, so a crashed copy of it opens without recovering.
+    device = device.SimulatePowerLoss();
+    provider = Open(device);
+    device.BeforeDurableChange = Capture;
+    for (var i = 0; provider.CheckpointCount == 0 && i < 1000; ++i)
+    {
+      var name = $"n{i}" + new string('n', 100);
+      provider.CreateFileStream(name, FileMode.Create, FileAccess.Write, FileShare.None).Dispose();
+      provider.DeleteFile(name);
+      provider.SyncDirectory("");
+    }
+    Assert.That(provider.CheckpointCount, Is.Positive);
+    provider.Dispose();
+    device.BeforeDurableChange = null;
+
+    var expected = Enumerable.Repeat(1L, 30).ToArray();
+    expected[3] = 2;
+    for (var i = 0; i < images.Count; ++i)
+    {
+      // The next session syncs a file and a new name, and the power fails before it closes.
+      using var session = Open(images[i]);
+      using (var stream = session.CreateFileStream("a", FileMode.Open, FileAccess.Write, FileShare.None))
+      {
+        stream.Position = 3 * FrameSize;
+        stream.Write(Frame(1, 3, 2));
+        stream.Flush(true);
+      }
+      session.CreateFileStream("b", FileMode.Create, FileAccess.Write, FileShare.None).Dispose();
+      session.SyncDirectory("");
+      using var reopened = Open(images[i].SimulatePowerLoss());
+      Assert.That(ReadFrames(reopened, "a", 1), Is.EqualTo(expected), $"image {i} of {images.Count}");
+      Assert.That(reopened.FileExists("b"), Is.True, $"image {i} of {images.Count}");
+      reopened.CheckConsistency();
+    }
+  }
+
   [Test]
   public void AClaimRecordedDuringASyncSurvivesTheBaseThatFollows()
   {
