@@ -1,7 +1,7 @@
 name: Publish Nuget Package
 
 # Manual: Actions > Publish Nuget Package > Run workflow. Publishes ZoneTree at the Version in
-# src/ZoneTree/Directory.Build.props, then tags the commit and creates a GitHub release.
+# src/ZoneTree/Directory.Build.props, then tags the commit v<version> and creates a GitHub release.
 # Any failure stops the run: nothing is tagged, released or uploaded unless nuget.org accepted the package.
 on:
   workflow_dispatch:
@@ -50,8 +50,9 @@ jobs:
             version=${BASH_REMATCH[1]}
           fi
           echo "Publishing ZoneTree $version (Version $raw)"
-          if git ls-remote --exit-code --tags origin "refs/tags/release-v$version" > /dev/null; then
-            echo "::error::release-v$version is already tagged. Raise Version in src/ZoneTree/Directory.Build.props."
+          tag="v$version"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null; then
+            echo "::error::$tag is already tagged. Raise Version in src/ZoneTree/Directory.Build.props."
             exit 1
           fi
           # 200 lists the published versions; 404 means nothing is published yet.
@@ -65,6 +66,7 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Build
         run: dotnet build --configuration Release
@@ -95,7 +97,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: >
-          gh release create "release-v${{ steps.version.outputs.version }}" artifacts/packages/*
+          gh release create "${{ steps.version.outputs.tag }}" artifacts/packages/*
           --target "$GITHUB_SHA"
           --title "ZoneTree ${{ steps.version.outputs.version }}"
           --generate-notes
