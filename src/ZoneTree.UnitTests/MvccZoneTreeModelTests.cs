@@ -308,10 +308,29 @@ public sealed class MvccZoneTreeModelTests
       if (hasSeek)
         iterator.Seek(seek);
       var actual = new List<KeyValuePair<int, int>>();
-      while (actual.Count < limit && iterator.Next())
-        actual.Add(iterator.Current);
+      // A batch read reads what a Next loop does, and joins the same range to the read set.
+      var batched = random.Next(2) == 0;
+      if (batched)
+      {
+        var keys = new int[8];
+        var values = new int[8];
+        while (actual.Count < limit)
+        {
+          var count = (int)Math.Min(1 + random.Next(keys.Length), (long)limit - actual.Count);
+          var read = iterator.Read(keys.AsSpan(0, count), values.AsSpan(0, count));
+          for (var i = 0; i < read; ++i)
+            actual.Add(KeyValuePair.Create(keys[i], values[i]));
+          if (read < count)
+            break;
+        }
+      }
+      else
+      {
+        while (actual.Count < limit && iterator.Next())
+          actual.Add(iterator.Current);
+      }
       Assert.That(actual, Is.EqualTo(expectedList),
-          $"scan reverse={reverse} seek={(hasSeek ? seek : "first")} limit={limit}");
+          $"scan reverse={reverse} seek={(hasSeek ? seek : "first")} limit={limit} batched={batched}");
 
       // The scan observed every key between its start and its last key,
       // or up to the end when it ran out of keys.

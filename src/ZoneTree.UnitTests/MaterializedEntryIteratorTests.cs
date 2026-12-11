@@ -43,9 +43,10 @@ public sealed class MaterializedEntryIteratorTests
           IteratorType.NoRefresh,
           includeDeletedRecords: false,
           contributeToTheBlockCache,
-          diskSegmentPrefetchSize: random.Next(2, 20));
+          // Sizes below two make adaptive iterators, whose batches grow while they scan.
+          diskSegmentPrefetchSize: random.Next(0, 20));
       iterator.Seek(keyOf(random.Next(-1, RecordCount * 2 + 2)));
-      for (var step = random.Next(1, 4); step > 0 && iterator.Next(); --step)
+      for (var step = random.Next(1, 20); step > 0 && iterator.Next(); --step)
       {
       }
     }

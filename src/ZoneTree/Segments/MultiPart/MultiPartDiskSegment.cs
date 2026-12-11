@@ -548,22 +548,32 @@ public sealed class MultiPartDiskSegment<TKey, TValue> : IDiskSegment<TKey, TVal
     return off + position;
   }
 
+  /// <summary>
+  /// Returns the iterator a merge reads. It reads a record's key and its value apart, so
+  /// a merge does not deserialize the values that newer segments replace.
+  /// </summary>
   public ISeekableIterator<TKey, TValue> GetSeekableIterator(bool contributeToTheBlockCache)
   {
-    return GetSeekableIterator(
-        contributeToTheBlockCache,
-        IteratorDefaultValues.DiskSegmentPrefetchSize);
+    var prefetchSize = IteratorDefaultValues.DiskSegmentPrefetchSize;
+    if (prefetchSize < 2)
+      return new SeekableIterator<TKey, TValue>(this, contributeToTheBlockCache);
+    return GetSeekableIterator(contributeToTheBlockCache, prefetchSize);
   }
 
   public ISeekableIterator<TKey, TValue> GetSeekableIterator(
       bool contributeToTheBlockCache,
       int prefetchSize)
   {
-    if (prefetchSize < 2)
-      return new SeekableIterator<TKey, TValue>(this, contributeToTheBlockCache);
-
     // Create the delegate once per segment instead of once per iterator.
     var readEntries = ReadEntriesHandler ??= ReadEntries;
+    // A tree iterator reads the value of every record, so it reads them together.
+    if (prefetchSize < 2)
+      return new PrefetchingSeekableIterator<TKey, TValue>(
+          this,
+          readEntries,
+          IteratorDefaultValues.AdaptivePrefetchSize,
+          contributeToTheBlockCache,
+          isAdaptive: true);
     return new PrefetchingSeekableIterator<TKey, TValue>(
           this,
           readEntries,

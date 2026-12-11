@@ -1,3 +1,4 @@
+using ZoneTree.Core;
 using ZoneTree.Comparers;
 using ZoneTree.Exceptions;
 using ZoneTree.Transactional.Conflicts;
@@ -20,8 +21,19 @@ namespace ZoneTree.Transactional.Mvcc;
 /// after the snapshot that writes inside the range, even a new key, conflicts.
 /// </para>
 /// <para>
+/// The iterator keeps the range of its position to itself while it reads, and publishes
+/// it to the read set when it leaves the position: at the next seek, at its disposal, or
+/// at the end of the transaction, which runs when no call of the iterator does. So a read
+/// takes no lock.
+/// </para>
+/// <para>
 /// A bounded iterator ends before the first key past its bound: above it,
-/// or below it in reverse.
+/// or below it in reverse, and at the bound itself when the bound is exclusive.
+/// </para>
+/// <para>
+/// When the storage iterator reads one disk segment, the iterator reads the records of
+/// its buffer directly, as a run, instead of a call per record. The storage iterator
+/// moves past them when the run ends, before any other call of it.
 /// </para>
 /// </remarks>
 internal sealed class MvccTransactionIterator<TKey, TValue> : ITransactionIterator<TKey, TValue>
@@ -35,13 +47,19 @@ internal sealed class MvccTransactionIterator<TKey, TValue> : ITransactionIterat
 
   readonly IRefComparer<TKey> Comparer;
 
-  readonly IZoneTreeIterator<VersionedKey<TKey>, VersionedValue<TValue>> Inner;
+  /// <summary>
+  /// The storage iterator. The storage tree is a <see cref="ZoneTreeIterator{TKey, TValue}"/>
+  /// owner, and the sealed type makes its calls direct.
+  /// </summary>
+  readonly ZoneTreeIterator<VersionedKey<TKey>, VersionedValue<TValue>> Inner;
 
   readonly bool IsReverse;
 
-  readonly bool HasBound;
+  bool HasBound;
 
-  readonly TKey Bound;
+  TKey Bound;
+
+  bool IsBoundInclusive;
 
   bool IsPositioned;
 
@@ -61,11 +79,45 @@ internal sealed class MvccTransactionIterator<TKey, TValue> : ITransactionIterat
 
   VersionedValue<TValue> PendingValue;
 
+  // The run of stored records read from the buffer of the storage iterator: the records
+  // from RunStart to RunEnd, exclusive, one step a record. The records before RunIndex
+  // were read, and the storage iterator moves past them when the run ends.
+  VersionedKey<TKey>[] RunKeys;
+
+  VersionedValue<TValue>[] RunValues;
+
+  int RunStart;
+
+  int RunIndex;
+
+  int RunEnd;
+
   KeyRange<TKey> Range;
 
+  /// <summary>
+  /// The index of the range in the read set, or -1 before it is published. Calls change
+  /// it, and so does a publication under the bookkeeping lock by the disposal or by the
+  /// end of the transaction, which never runs during a call.
+  /// </summary>
   int RangeIndex = -1;
 
+  /// <summary>
+  /// True once <see cref="Next"/> read from the position: its range joins the read set.
+  /// </summary>
+  bool IsRangeRead;
+
   int isDisposed;
+
+  int inCall;
+
+  /// <summary>
+  /// The last version the iterator checked, and whether the transaction sees it.
+  /// Consecutive records often share a version, such as the rows of one bulk load,
+  /// and the visibility of a version does not change while the transaction runs.
+  /// </summary>
+  long lastVersion = long.MinValue;
+
+  bool isLastVersionVisible;
 
   TKey currentKey;
 
@@ -86,18 +138,14 @@ internal sealed class MvccTransactionIterator<TKey, TValue> : ITransactionIterat
       MvccZoneTree<TKey, TValue> tree,
       IRefComparer<TKey> comparer,
       bool isReverse,
-      TransactionIteratorOptions options,
-      bool hasBound,
-      TKey bound)
+      TransactionIteratorOptions options)
   {
     Transaction = transaction;
     ReadSet = transaction is MvccTransaction<TKey, TValue> { TracksReads: true } writer ?
         writer : null;
     Comparer = comparer;
     IsReverse = isReverse;
-    HasBound = hasBound;
-    Bound = bound;
-    Inner = tree.CreateStorageIterator(
+    Inner = (ZoneTreeIterator<VersionedKey<TKey>, VersionedValue<TValue>>)tree.CreateStorageIterator(
         isReverse,
         options?.ContributeToTheBlockCache ?? true,
         options?.DiskSegmentPrefetchSize ?? 0);
@@ -108,11 +156,28 @@ internal sealed class MvccTransactionIterator<TKey, TValue> : ITransactionIterat
     BeginUse();
     try
     {
+      HasBound = false;
       SeekCore(in key);
     }
     finally
     {
-      Transaction.EndOperation();
+      EndUse();
+    }
+  }
+
+  public void Seek(in TKey key, in TKey bound, bool isBoundInclusive)
+  {
+    BeginUse();
+    try
+    {
+      HasBound = true;
+      Bound = bound;
+      IsBoundInclusive = isBoundInclusive;
+      SeekCore(in key);
+    }
+    finally
+    {
+      EndUse();
     }
   }
 
@@ -137,12 +202,13 @@ internal sealed class MvccTransactionIterator<TKey, TValue> : ITransactionIterat
     }
     finally
     {
-      Transaction.EndOperation();
+      EndUse();
     }
   }
 
   void SeekFirstCore()
   {
+    HasBound = false;
     ResetPosition();
     Inner.SeekFirst();
     // The range starts at the start of the key space (the end in reverse)
@@ -159,7 +225,32 @@ internal sealed class MvccTransactionIterator<TKey, TValue> : ITransactionIterat
     }
     finally
     {
-      Transaction.EndOperation();
+      EndUse();
+    }
+  }
+
+  /// <summary>
+  /// Reads the next records into the spans as consecutive <see cref="Next"/> calls would,
+  /// in one call, and returns their number.
+  /// </summary>
+  public int Read(Span<TKey> keys, Span<TValue> values)
+  {
+    var count = Math.Min(keys.Length, values.Length);
+    BeginUse();
+    try
+    {
+      var read = 0;
+      while (read < count && NextCore())
+      {
+        keys[read] = currentKey;
+        values[read] = currentValue;
+        ++read;
+      }
+      return read;
+    }
+    finally
+    {
+      EndUse();
     }
   }
 
@@ -186,38 +277,96 @@ internal sealed class MvccTransactionIterator<TKey, TValue> : ITransactionIterat
     }
     // Every key examined during the call joins the read set,
     // including skipped versions after the last returned key.
-    PublishRange();
+    IsRangeRead = true;
     return found;
   }
 
   /// <summary>
-  /// Reads the next stored record. An exhausted storage iterator would start
-  /// over after a refresh, so it is not read again until the next seek.
+  /// Reads the next stored record, from the run while it lasts. An exhausted storage
+  /// iterator would start over after a refresh, so it is not read again until the next seek.
   /// </summary>
-  bool NextStored()
+  bool NextStored(out VersionedKey<TKey> key, out VersionedValue<TValue> value)
   {
-    if (IsExhausted)
-      return false;
-    if (Inner.Next())
-      return true;
-    IsExhausted = true;
+    if (!IsExhausted)
+    {
+      while (true)
+      {
+        // A refresh can bring segments with the transaction's own later writes: the
+        // run ends, and the storage iterator refreshes as its next read would.
+        if (RunIndex != RunEnd && !Inner.RequiresRefresh)
+        {
+          key = RunKeys[RunIndex];
+          value = RunValues[RunIndex];
+          RunIndex += IsReverse ? -1 : 1;
+          // The storage iterator skips the records its tree deleted, which a run holds.
+          if (value.Kind == VersionedValueKind.Deleted)
+            continue;
+          return true;
+        }
+        if (RunKeys != null)
+          EndRun();
+        if (StartRun())
+          continue;
+        if (Inner.Next())
+        {
+          key = Inner.CurrentKey;
+          value = Inner.CurrentValue;
+          return true;
+        }
+        IsExhausted = true;
+        break;
+      }
+    }
+    key = default;
+    value = default;
     return false;
+  }
+
+  /// <summary>
+  /// Starts a run at the next stored record if the storage iterator has one.
+  /// </summary>
+  bool StartRun()
+  {
+    var count = Inner.PeekRun(out var keys, out var values, out var start);
+    if (count == 0)
+      return false;
+    RunKeys = keys;
+    RunValues = values;
+    RunStart = RunIndex = start;
+    RunEnd = IsReverse ? start - count : start + count;
+    return true;
+  }
+
+  /// <summary>
+  /// Ends the run: the storage iterator moves past the records read from it.
+  /// </summary>
+  void EndRun()
+  {
+    var read = IsReverse ? RunStart - RunIndex : RunIndex - RunStart;
+    DropRun();
+    if (read > 0)
+      Inner.SkipRun(read);
+  }
+
+  /// <summary>
+  /// Drops the run before the storage iterator seeks.
+  /// </summary>
+  void DropRun()
+  {
+    RunKeys = null;
+    RunValues = null;
+    RunStart = RunIndex = RunEnd = 0;
   }
 
   bool NextForward()
   {
-    while (NextStored())
+    while (NextStored(out var key, out var value))
     {
-      var key = Inner.CurrentKey;
       // System records sort before the data records.
       if (key.Kind != VersionedKeyKind.Data)
         continue;
-      if (IsPastBound(in key.Key))
-      {
-        IsExhausted = true;
-        return false;
-      }
-      Extend(in key.Key);
+      // The older versions of a key follow its newest one. Only a new key
+      // can pass the bound, and the range already reaches the group's key.
       if (HasGroup && Comparer.Compare(in GroupKey, in key.Key) == 0)
       {
         if (IsGroupResolved)
@@ -225,14 +374,19 @@ internal sealed class MvccTransactionIterator<TKey, TValue> : ITransactionIterat
       }
       else
       {
+        if (IsPastBound(in key.Key))
+        {
+          IsExhausted = true;
+          return false;
+        }
+        Extend(in key.Key);
         GroupKey = key.Key;
         HasGroup = true;
         IsGroupResolved = false;
       }
-      if (!Transaction.IsVisible(key.Version))
+      if (!IsVisible(key.Version))
         continue;
       IsGroupResolved = true;
-      var value = Inner.CurrentValue;
       if (value.Kind == VersionedValueKind.Tombstone)
         continue;
       SetCurrent(in key.Key, in value.Value);
@@ -246,18 +400,18 @@ internal sealed class MvccTransactionIterator<TKey, TValue> : ITransactionIterat
     while (HasPending || FetchPending())
     {
       var key = PendingKey.Key;
+      Extend(in key);
       var hasVisible = false;
       VersionedValue<TValue> visible = default;
       // The versions of a key come oldest first; the last visible one is the newest.
       do
       {
-        Extend(in PendingKey.Key);
-        if (Transaction.IsVisible(PendingKey.Version))
+        if (IsVisible(PendingKey.Version))
         {
           hasVisible = true;
           visible = PendingValue;
         }
-      } while (FetchPending() && Comparer.Compare(in PendingKey.Key, in key) == 0);
+      } while (FetchVersion(in key));
 
       if (hasVisible && visible.Kind == VersionedValueKind.Value)
       {
@@ -268,18 +422,20 @@ internal sealed class MvccTransactionIterator<TKey, TValue> : ITransactionIterat
     return false;
   }
 
+  /// <summary>
+  /// Reads the first record of the next key into the pending record.
+  /// </summary>
   bool FetchPending()
   {
     // System records sort before the data records, so they end a reverse iteration.
-    if (NextStored())
+    if (NextStored(out var key, out var value))
     {
-      var key = Inner.CurrentKey;
       if (key.Kind == VersionedKeyKind.Data)
       {
         if (!IsPastBound(in key.Key))
         {
           PendingKey = key;
-          PendingValue = Inner.CurrentValue;
+          PendingValue = value;
           HasPending = true;
           return true;
         }
@@ -290,12 +446,50 @@ internal sealed class MvccTransactionIterator<TKey, TValue> : ITransactionIterat
     return false;
   }
 
+  /// <summary>
+  /// Reads the next version of a key into the pending record. Returns false at the end,
+  /// or at the first record of another key, which stays pending if it is within the bound.
+  /// Only a new key can pass the bound.
+  /// </summary>
+  bool FetchVersion(in TKey key)
+  {
+    if (NextStored(out var next, out var value))
+    {
+      if (next.Kind == VersionedKeyKind.Data)
+      {
+        var isSameKey = Comparer.Compare(in next.Key, in key) == 0;
+        if (isSameKey || !IsPastBound(in next.Key))
+        {
+          PendingKey = next;
+          PendingValue = value;
+          HasPending = true;
+          return isSameKey;
+        }
+        IsExhausted = true;
+      }
+    }
+    HasPending = false;
+    return false;
+  }
+
+  bool IsVisible(long version)
+  {
+    if (version != lastVersion)
+    {
+      isLastVersionVisible = Transaction.IsVisible(version);
+      lastVersion = version;
+    }
+    return isLastVersionVisible;
+  }
+
   bool IsPastBound(in TKey key)
   {
     if (!HasBound)
       return false;
     var result = Comparer.Compare(in key, in Bound);
-    return IsReverse ? result < 0 : result > 0;
+    if (IsReverse)
+      result = -result;
+    return result > 0 || result == 0 && !IsBoundInclusive;
   }
 
   void SetCurrent(in TKey key, in TValue value)
@@ -306,21 +500,40 @@ internal sealed class MvccTransactionIterator<TKey, TValue> : ITransactionIterat
   }
 
   /// <summary>
-  /// Starts an operation of the transaction. An iterator of an ended transaction
-  /// reports the end of the transaction, and a disposed one of an active transaction
-  /// reports its disposal.
+  /// Starts a call, which the end of the transaction waits for. An iterator of an
+  /// ended transaction reports the end of the transaction, and a disposed one of an
+  /// active transaction reports its disposal.
   /// </summary>
+  /// <remarks>
+  /// A call flags the iterator instead of counting an operation of the transaction:
+  /// the flag's cache line belongs to the caller, so concurrent iterators of one
+  /// transaction do not contend, and a call costs one atomic instruction. The exchange
+  /// is a full fence, and the end of the transaction sets its stop flag before it reads
+  /// the iterators' flags, so either the end waits for the call or the call sees the end.
+  /// A batch <see cref="Read"/> flags itself once for all of its records.
+  /// </remarks>
   void BeginUse()
   {
-    Transaction.BeginOperation();
-    if (Volatile.Read(ref isDisposed) == 0)
+    Interlocked.Exchange(ref inCall, 1);
+    if (Transaction.AcceptsOperations && Volatile.Read(ref isDisposed) == 0)
       return;
+    EndUse();
+    // Throws for an ended or ending transaction.
+    Transaction.BeginOperation();
     Transaction.EndOperation();
     ObjectDisposedException.ThrowIf(true, this);
   }
 
+  void EndUse() => Volatile.Write(ref inCall, 0);
+
+  /// <summary>
+  /// True while a call of the iterator runs.
+  /// </summary>
+  internal bool IsInCall => Volatile.Read(ref inCall) != 0;
+
   void ResetPosition()
   {
+    DropRun();
     IsPositioned = true;
     IsExhausted = false;
     HasCurrent = false;
@@ -330,17 +543,24 @@ internal sealed class MvccTransactionIterator<TKey, TValue> : ITransactionIterat
   }
 
   /// <summary>
-  /// Starts the range of a new position. It joins the read set
-  /// when <see cref="Next"/> reads from it.
+  /// Starts the range of a new position, after the range of the previous position
+  /// joined the read set if <see cref="Next"/> read from it. The new range joins
+  /// the read set when <see cref="Next"/> reads from it.
   /// </summary>
   void StartRange(in KeyRange<TKey> range)
   {
+    if (IsRangeRead && ReadSet != null)
+      ReadSet.PublishReadRange(ref RangeIndex, in Range);
     Range = range;
     RangeIndex = -1;
+    IsRangeRead = false;
   }
 
   void Extend(in TKey key)
   {
+    // Only the read set uses the range.
+    if (ReadSet == null)
+      return;
     if (IsReverse)
     {
       Range.Low = key;
@@ -353,14 +573,15 @@ internal sealed class MvccTransactionIterator<TKey, TValue> : ITransactionIterat
     }
   }
 
-  void PublishRange()
+  /// <summary>
+  /// Publishes the range of the position to the read set if <see cref="Next"/> read
+  /// from it. Called under the bookkeeping lock by the disposal of the iterator and
+  /// by the end of the transaction, which runs when no call of the iterator does.
+  /// </summary>
+  internal void PublishRangeLocked()
   {
-    if (ReadSet == null)
-      return;
-    if (RangeIndex < 0)
-      RangeIndex = ReadSet.AddReadRange(in Range);
-    else
-      ReadSet.UpdateReadRange(RangeIndex, in Range);
+    if (IsRangeRead && ReadSet != null)
+      ReadSet.PublishReadRangeLocked(ref RangeIndex, in Range);
   }
 
   /// <summary>

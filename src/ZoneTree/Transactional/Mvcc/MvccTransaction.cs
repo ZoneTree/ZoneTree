@@ -211,21 +211,27 @@ internal sealed class MvccTransaction<TKey, TValue> :
   }
 
   /// <summary>
-  /// Adds a range to the read set and returns its index.
+  /// Adds a range to the read set, or replaces the range at the index,
+  /// and sets the index. The index changes under the bookkeeping lock.
   /// </summary>
-  internal int AddReadRange(in KeyRange<TKey> range)
+  internal void PublishReadRange(ref int index, in KeyRange<TKey> range)
   {
     lock (BookkeepingLock)
-    {
-      (ReadRanges ??= new()).Add(range);
-      return ReadRanges.Count - 1;
-    }
+      PublishReadRangeLocked(ref index, in range);
   }
 
-  internal void UpdateReadRange(int index, in KeyRange<TKey> range)
+  /// <summary>
+  /// <see cref="PublishReadRange"/> for a caller that holds the bookkeeping lock.
+  /// </summary>
+  internal void PublishReadRangeLocked(ref int index, in KeyRange<TKey> range)
   {
-    lock (BookkeepingLock)
+    if (index >= 0)
+    {
       ReadRanges[index] = range;
+      return;
+    }
+    (ReadRanges ??= new()).Add(range);
+    index = ReadRanges.Count - 1;
   }
 
   /// <summary>
