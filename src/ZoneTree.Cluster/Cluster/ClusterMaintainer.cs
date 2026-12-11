@@ -15,6 +15,8 @@ internal sealed class ClusterMaintainer : IMaintainer
   // The defaults of a ZoneTree maintainer, used until a column maintainer reports its own.
   int mergeThreshold;
   int maximumReadOnlySegmentCount = 64;
+  int minimumBottomSegmentsToMerge = 4;
+  double bottomSegmentsSizeRatio = 2;
   bool enableInactiveCacheCleanup;
   TimeSpan blockCacheLifetime = TimeSpan.FromMinutes(1);
   TimeSpan inactiveBlockCacheCleanupInterval = TimeSpan.FromSeconds(30);
@@ -39,6 +41,8 @@ internal sealed class ClusterMaintainer : IMaintainer
     var first = Maintainers.Values.First();
     mergeThreshold = first.MergeThreshold;
     maximumReadOnlySegmentCount = first.MaximumReadOnlySegmentCount;
+    minimumBottomSegmentsToMerge = first.MinimumBottomSegmentsToMerge;
+    bottomSegmentsSizeRatio = first.BottomSegmentsSizeRatio;
     enableInactiveCacheCleanup = first.EnableInactiveCacheCleanup;
     blockCacheLifetime = first.BlockCacheLifetime;
     inactiveBlockCacheCleanupInterval = first.InactiveBlockCacheCleanupInterval;
@@ -54,6 +58,8 @@ internal sealed class ClusterMaintainer : IMaintainer
       var maintainer = column.CreateMaintainer();
       maintainer.MergeThreshold = mergeThreshold;
       maintainer.MaximumReadOnlySegmentCount = maximumReadOnlySegmentCount;
+      maintainer.MinimumBottomSegmentsToMerge = minimumBottomSegmentsToMerge;
+      maintainer.BottomSegmentsSizeRatio = bottomSegmentsSizeRatio;
       maintainer.BlockCacheLifetime = blockCacheLifetime;
       maintainer.InactiveBlockCacheCleanupInterval = inactiveBlockCacheCleanupInterval;
       maintainer.EnableInactiveCacheCleanup = enableInactiveCacheCleanup;
@@ -106,6 +112,24 @@ internal sealed class ClusterMaintainer : IMaintainer
     set
     {
       Set(() => maximumReadOnlySegmentCount = value, maintainer => maintainer.MaximumReadOnlySegmentCount = value);
+    }
+  }
+
+  public int MinimumBottomSegmentsToMerge
+  {
+    get => minimumBottomSegmentsToMerge;
+    set
+    {
+      Set(() => minimumBottomSegmentsToMerge = value, maintainer => maintainer.MinimumBottomSegmentsToMerge = value);
+    }
+  }
+
+  public double BottomSegmentsSizeRatio
+  {
+    get => bottomSegmentsSizeRatio;
+    set
+    {
+      Set(() => bottomSegmentsSizeRatio = value, maintainer => maintainer.BottomSegmentsSizeRatio = value);
     }
   }
 
@@ -166,6 +190,9 @@ internal sealed class ClusterMaintainer : IMaintainer
     foreach (var maintainer in Snapshot())
       maintainer.StartBottomSegmentsMerge(fromIndex, toIndex);
   }
+
+  // The columns' merges run at once.
+  public void MergeAllBottomSegments() => Parallel.ForEach(Snapshot(), static maintainer => maintainer.MergeAllBottomSegments());
 
   public void Dispose()
   {

@@ -59,13 +59,20 @@ public sealed unsafe partial class CompressedFileStream : Stream, IDisposable
 
   readonly IFileStream TailStream;
 
-  readonly bool UseMemoryMappedTail;
+  // Turned off when the tail's stream declines a mapping.
+  bool UseMemoryMappedTail;
 
   volatile DecompressedBlock TailBlock;
 
   volatile DecompressedBlock CurrentBlock;
 
   volatile int CurrentBlockPosition;
+
+  // The end of the main file prefix whose blocks the recovery in the constructor validated.
+  // A read of a block in it skips the checksum, so a replay after opening hashes each block once.
+  // Only truncations change the bytes of the prefix, and they shorten it. Every later block is
+  // validated when it is read.
+  long ValidatedMainLength;
 
   byte[] CompressedReadBuffer;
 
@@ -134,6 +141,18 @@ public sealed unsafe partial class CompressedFileStream : Stream, IDisposable
   // block ended this file's recoverable prefix.
   internal bool RecoveryTruncated { get; private set; }
 
+  /// <summary>
+  /// Whether the tail held a valid sync checkpoint when this stream opened, so a disk sync
+  /// of this file completed before.
+  /// </summary>
+  internal bool HasRecoveredCheckpoint { get; }
+
+  /// <summary>
+  /// Runs before each sync checkpoint is written, under this stream's locks. A shared journal
+  /// syncs the directory there, so a checkpoint also tells that the file's name is on disk.
+  /// </summary>
+  internal Action BeforeCheckpoint { get; set; }
+
   public override bool CanRead => FileStream.CanRead;
 
   public override bool CanSeek => FileStream.CanRead;
@@ -160,7 +179,7 @@ public sealed unsafe partial class CompressedFileStream : Stream, IDisposable
   /// <param name="compressionMethod">The compression method of a new file.</param>
   /// <param name="compressionLevel">The compression level.</param>
   /// <param name="useMemoryMappedTail">
-  /// Maps the tail file into memory if it is a local file.
+  /// Maps the tail file into memory if its stream can map it: a local file, or a file of a single-file container.
   /// Disabling it costs a system call per write.
   /// </param>
   public CompressedFileStream(
@@ -188,7 +207,7 @@ public sealed unsafe partial class CompressedFileStream : Stream, IDisposable
         FileMode.OpenOrCreate,
         FileAccess.ReadWrite,
         FileShare.None, 0);
-    UseMemoryMappedTail = useMemoryMappedTail && TailStream is LocalFileStream;
+    UseMemoryMappedTail = useMemoryMappedTail && TailStream is IMappableFileStream;
 
     BinaryReader = new BinaryReader(FileStream.ToStream(), Encoding.UTF8, true);
     BinaryWriter = new BinaryWriter(FileStream.ToStream(), Encoding.UTF8, true);
@@ -210,6 +229,7 @@ public sealed unsafe partial class CompressedFileStream : Stream, IDisposable
         WriteMetadata();
       }
       var hasCheckpoint = LoadSyncCheckpoint();
+      HasRecoveredCheckpoint = hasCheckpoint;
       RecoverMainFileAndTail();
       TailHasDurableData = TailBlock.Length > 0;
       InitializeRecoveredState(hasCheckpoint);
