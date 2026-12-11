@@ -70,6 +70,7 @@ internal sealed partial class SharedWalStore<TKey, TValue> : ISharedWalStore, ID
     internal long Length;
     internal volatile bool Sealed;
     internal bool DurableSeal;
+    // Whether the chunk's name is on disk. Changed under SyncLock, or while the store opens.
     internal bool NameSynced;
     internal CompressedFileStream Stream;
     // Rotation holds StorageLock; syncs release it while flushing. This lock
@@ -88,8 +89,8 @@ internal sealed partial class SharedWalStore<TKey, TValue> : ISharedWalStore, ID
     internal long ReplacementStart;
     internal long ReplacementEnd;
     internal long PendingStart;
-    internal List<SharedWalRecord> Records = new();
-    internal List<SharedWalRecord> Pending;
+    internal SharedWalRecordList Records = new();
+    internal SharedWalRecordList Pending;
   }
 
   internal SharedWalStore(IZoneTreeLogger logger, IFileStreamProvider files, string directory,
@@ -107,13 +108,15 @@ internal sealed partial class SharedWalStore<TKey, TValue> : ISharedWalStore, ID
     Files.CreateDirectory(directory);
     try
     {
-      // Persist the journal directory and every ancestor link that recursive
-      // creation may have added before publishing a manifest inside it.
-      SyncDirectoryTree(directory);
+      // A manifest is published only after the journal directory and its ancestors were
+      // synced, so a store that has one opens without a directory sync.
       if (Files.FileExists(ManifestPath))
         ReadManifest();
       else
       {
+        // Persist the journal directory and every ancestor link that recursive
+        // creation may have added before publishing a manifest inside it.
+        SyncDirectoryTree(directory);
         Mode = options.Mode;
         StoreId = BinaryPrimitives.ReadInt64LittleEndian(Guid.NewGuid().ToByteArray());
         WriteManifest();
@@ -224,8 +227,29 @@ internal sealed partial class SharedWalStore<TKey, TValue> : ISharedWalStore, ID
 
   string ChunkPath(long id) => Path.Combine(DirectoryPath, id.ToString("D20", CultureInfo.InvariantCulture) + ".wal");
 
-  CompressedFileStream OpenChunk(string path) => new(Logger, Files, path,
-      Options.CompressionBlockSize, false, TimeSpan.Zero, Options.CompressionMethod, Options.CompressionLevel);
+  CompressedFileStream OpenChunk(Chunk chunk)
+  {
+    var stream = new CompressedFileStream(Logger, Files, chunk.Path,
+        Options.CompressionBlockSize, false, TimeSpan.Zero, Options.CompressionMethod, Options.CompressionLevel);
+    // A checkpoint then tells a later open that the chunk's name is on disk too.
+    stream.BeforeCheckpoint = () => SyncChunkName(chunk);
+    return stream;
+  }
+
+  /// <summary>
+  /// Puts the chunk's name on disk before its stream writes a sync checkpoint. A chunk that
+  /// opens with a checkpoint therefore needs no directory sync, even after a crash.
+  /// </summary>
+  /// <remarks>
+  /// Checkpoints are written under SyncLock or while the store opens, and so is the flag.
+  /// </remarks>
+  void SyncChunkName(Chunk chunk)
+  {
+    if (chunk.NameSynced)
+      return;
+    Files.SyncDirectory(DirectoryPath);
+    chunk.NameSynced = true;
+  }
 
   Chunk CreateChunk(long id, long sequence)
   {
@@ -234,7 +258,7 @@ internal sealed partial class SharedWalStore<TKey, TValue> : ISharedWalStore, ID
       Id = id, Path = ChunkPath(id), BaseSequence = sequence,
       LastSequence = sequence, Length = SharedWalRecord.MinimumSize
     };
-    chunk.Stream = OpenChunk(chunk.Path);
+    chunk.Stream = OpenChunk(chunk);
     new SharedWalRecord(SharedWalRecordKind.ChunkHeader, sequence, id, StoreId, default, default).Write(chunk.Stream);
     Chunks.Add(chunk);
     return chunk;

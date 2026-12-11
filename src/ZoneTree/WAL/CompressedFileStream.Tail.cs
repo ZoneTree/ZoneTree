@@ -57,9 +57,7 @@ public sealed unsafe partial class CompressedFileStream
     var tailBlock = TailBlock;
     try
     {
-      if (UseMemoryMappedTail)
-        MapTail(tailBlock);
-      else
+      if (!(UseMemoryMappedTail && TryMapTail(tailBlock)))
         OpenTailForAppends(tailBlock);
     }
     catch (Exception e)
@@ -73,20 +71,27 @@ public sealed unsafe partial class CompressedFileStream
     IsTailPrepared = true;
   }
 
-  void MapTail(DecompressedBlock tailBlock)
+  bool TryMapTail(DecompressedBlock tailBlock)
   {
     // The header can leave the block length to the file length,
     // so it must tell the length itself before the file grows.
     WriteTailHeader(tailBlock.BlockIndex, tailBlock.Length);
     PrepareCheckpointRegion();
-    var localFileStream = (LocalFileStream)TailStream;
     var capacity = (int)Math.Min(BlockSize, CheckpointOffset - TailHeaderSize);
-    MappedTail = new MappedTailFile(localFileStream.BaseFileStream, capacity);
+    var mapping = ((IMappableFileStream)TailStream).MapPrefix(TailHeaderSize + capacity);
+    if (mapping == null)
+    {
+      // The stream cannot map its file: appends go through it, header and checkpoint region as prepared above.
+      UseMemoryMappedTail = false;
+      return false;
+    }
+    MappedTail = new MappedTailFile(mapping, capacity);
     TailBlock = new DecompressedBlock(
         tailBlock.BlockIndex, MappedTail.Memory, CompressionMethod, CompressionLevel)
     {
       Length = tailBlock.Length
     };
+    return true;
   }
 
   void OpenTailForAppends(DecompressedBlock tailBlock)
