@@ -1,8 +1,10 @@
 {
   "pageLinks": true,
   "icons": {
+    "sql/": "iconoir:database-search",
+    "sql/index.mdx": "iconoir:database-search",
     "index.mdx": "iconoir:home",
-    "getting-started.mdx": "iconoir:rocket",
+    "/docs/getting-started/": "iconoir:rocket",
     "usage/": "iconoir:database-script",
     "usage/index.mdx": "iconoir:database-script",
     "concepts/": "iconoir:book",
@@ -59,6 +61,16 @@
     "tuning/disk-segments.mdx",
     "tuning/large-values.mdx",
     "building-systems/",
-    "building-systems/partitioning-and-replication.md"
+    "building-systems/partitioning-and-replication.md",
+    "sql/",
+    "sql/index.mdx",
+    "sql/getting-started.mdx",
+    "sql/native-api.mdx",
+    "sql/ado-net.mdx",
+    "sql/sql-and-types.mdx",
+    "sql/transactions-and-storage.mdx",
+    "sql/query-execution.mdx",
+    "sql/ztsql.mdx",
+    "sql/performance.mdx"
   ]
 }

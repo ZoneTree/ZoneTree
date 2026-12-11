@@ -1,0 +1,199 @@
+---
+title: ADO.NET and Dapper
+description: Connect to ZoneTree.Sql with ZoneTreeSqlConnection. Set connection string keys, run commands with parameters, read typed values and streams, and use transactions, batches, data sources, and Dapper.
+---
+
+<SectionHeader
+  class="zt-guide-intro"
+  eyebrow="ZONETREE.SQL / ADO.NET"
+  title="The ADO.NET provider"
+  titleTag="h1"
+  titleId="sql-ado-title"
+  subtitle="ZoneTreeSqlConnection is a DbConnection. Existing ADO.NET code, Dapper, and dependency injection through DbDataSource work with ZoneTree.Sql as they do with other providers."/>
+
+<Grid columns="1" columnsMd="3" class="gap-3 zt-guide-outcomes">
+  <Panel tone="accent" variant="surface" class="p-0" bodyClass="p-4"
+    ><strong>Standard types</strong>
+    <p>Connection, command, parameter, reader, transaction, batch, data source, and factory.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>Typed values</strong>
+    <p>Dates as <code>DateOnly</code>, times as <code>TimeOnly</code>, UUIDs as <code>Guid</code>, decimals as <code>decimal</code>.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>Streams</strong>
+    <p>Large values stream from disk, reading only the parts you ask for.</p></Panel>
+</Grid>
+
+## Connect and query
+
+```csharp
+using ZoneTree.Sql;
+
+using var connection = new ZoneTreeSqlConnection("Data Source=data/app");
+connection.Open();
+
+using (var create = connection.CreateCommand())
+{
+    create.CommandText = """
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY,
+            email TEXT NOT NULL UNIQUE,
+            joined DATE NOT NULL,
+            score REAL NOT NULL DEFAULT 0)
+        """;
+    create.ExecuteNonQuery();
+}
+
+using (var insert = connection.CreateCommand())
+{
+    insert.CommandText = "INSERT INTO users (email, joined, score) VALUES (@email, @joined, @score)";
+    insert.Parameters.AddWithValue("@email", "ada@example.com");
+    insert.Parameters.AddWithValue("@joined", new DateOnly(2026, 3, 1));
+    insert.Parameters.AddWithValue("@score", 9.5);
+    insert.ExecuteNonQuery();
+}
+
+using var select = connection.CreateCommand();
+select.CommandText = "SELECT id, email, joined, score FROM users WHERE score > @min";
+select.Parameters.AddWithValue("@min", 5);
+using var reader = select.ExecuteReader();
+while (reader.Read())
+    Console.WriteLine($"{reader.GetInt64(0)} {reader.GetString(1)} {reader.GetFieldValue<DateOnly>(2)} {reader.GetDouble(3)}");
+```
+
+- **Parameters** take the `@`, `:`, and `$` prefixes, or `?` and `?NNN` by position. A parameter's SQL type comes from its .NET value, or from `DbType` when you set it.
+- **`ExecuteNonQuery`** runs every statement of the command text. It returns the rows its `INSERT`, `UPDATE`, and `DELETE` statements changed, and -1 when it has none of them.
+- **Several statements** can be open on one connection at once, each reading in the same transaction.
+- **`CommandTimeout`** bounds each step of a statement's work, 30 seconds by default; 0 sets no limit. `Cancel()` stops a running command. Both fail it with the `Interrupt` code.
+
+## Connection strings
+
+| Key | Values | Default |
+| --- | --- | --- |
+| `Data Source` | A directory, a file with `Single File`, `:memory:`, or a name with `Mode=Memory` | |
+| `Single File` | `True` keeps the database in one file | `False` |
+| `Mode` | `ReadWriteCreate`, `ReadWrite`, `ReadOnly`, `Memory` | `ReadWriteCreate` |
+| `Cache` | `Private` or `Shared`, for in-memory databases | `Private` |
+| `Synchronous` | `Off`, `Normal`, `Full` | `Normal` |
+| `Write Concurrency` | `Optimistic` (many writers) or `Serialized` (one at a time, as in SQLite) | `Optimistic` |
+| `Busy Timeout` | Seconds a statement retries conflicts or waits for locks | `5` |
+| `Foreign Keys` | `True` or `False` | `True` |
+| `Out Of Row Threshold` | Bytes past which a TEXT or BLOB value is stored apart from its row | `4096` |
+| `Query Memory Limit` | Bytes a statement may hold before it spills to disk; 0 sets no limit | `0` |
+| `Temp Directory` | Where statements spill | `temp` in a directory database |
+| `Pooling` | Keeps a file database open after its last connection closes, so the next open is free | `True` |
+
+`ZoneTreeSqlConnectionStringBuilder` builds and parses these strings. `Data Source=:memory:` gives each connection a private in-memory database. `Data Source=name;Mode=Memory;Cache=Shared` shares one, by name, between the connections of a process, as in SQLite.
+
+## Read values
+
+`GetValue` returns each SQL type's .NET value, and `GetFieldValue<T>` converts to the other types listed:
+
+| SQL type | `GetValue` returns | Also readable as |
+| --- | --- | --- |
+| `INTEGER` | `long` | `int`, `short`, `byte`, `bool`, `decimal`, `double` |
+| `REAL` | `double` | `float`, `decimal` |
+| `TEXT` | `string` | `ReadOnlyMemory<byte>` (UTF-8, no copy), `char`, `TextReader` |
+| `BLOB` | `byte[]` | `Stream`, `ReadOnlyMemory<byte>` |
+| `BOOLEAN` | `bool` | `long` (1 or 0) |
+| `DECIMAL` | `decimal` | `double` |
+| `DATE` | `DateOnly` | `DateTime` |
+| `TIME` | `TimeOnly` | `TimeSpan` |
+| `TIMESTAMP` | `DateTime` | `DateTimeOffset` |
+| `UUID` | `Guid` | `string` |
+| `JSON` | `string` | `ReadOnlyMemory<byte>` |
+| NULL | `DBNull.Value` | |
+
+### Stream large values
+
+A TEXT or BLOB value longer than the `Out Of Row Threshold` is stored in 64 KiB chunks next to its row. When a query returns such a value unchanged, `GetStream`, `GetBytes`, and `GetChars` read only the chunks a read touches. Inside a read-write transaction, a query reads whole values.
+
+```csharp
+using var command = connection.CreateCommand();
+command.CommandText = "SELECT body FROM documents WHERE id = @id";
+command.Parameters.AddWithValue("@id", 1);
+using var reader = command.ExecuteReader();
+if (reader.Read())
+{
+    using var body = reader.GetStream(0);
+    body.Seek(100_000, SeekOrigin.Begin);   // Seeks without reading what it skips.
+    var part = new byte[4096];
+    body.ReadExactly(part);
+}
+```
+
+## Transactions
+
+```csharp
+using var transaction = connection.BeginTransaction();
+// ... commands on this connection run in the transaction ...
+transaction.Commit();
+```
+
+- **Isolation:** `BeginTransaction()` and `IsolationLevel.Serializable` run serializable. `IsolationLevel.Snapshot` runs snapshot isolation. Every other level runs serializable.
+- **Savepoints:** `transaction.Save(name)`, `Rollback(name)`, and `Release(name)`.
+- **Dispose:** disposing a transaction that has not committed rolls it back.
+- **Conflicts:** a commit that loses to a conflicting transaction fails with `ZoneTreeSqlErrorCode.Busy` and rolls back. Its exception's `IsTransient` is true: run the whole unit of work again.
+- **Deferred foreign keys:** a commit they fail leaves the transaction open, as SQLite does. Fix the rows and commit again, or roll back.
+
+A command runs in the connection's open transaction whether or not you set its `Transaction` property.
+
+## Dapper
+
+Dapper works on `ZoneTreeSqlConnection` as on any ADO.NET connection, and opens it when it is closed:
+
+```csharp
+using Dapper;
+using ZoneTree.Sql;
+
+using var connection = new ZoneTreeSqlConnection("Data Source=data/dapper");
+
+connection.Execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, score REAL NOT NULL)");
+connection.Execute("INSERT INTO users (email, score) VALUES (@Email, @Score)",
+    new[] { new { Email = "ada@example.com", Score = 9.5 }, new { Email = "grace@example.com", Score = 7.25 } });
+
+var users = connection.Query<User>("SELECT id, email, score FROM users WHERE score > @min ORDER BY id", new { min = 5 });
+var top = connection.ExecuteScalar<string>("SELECT email FROM users ORDER BY score DESC LIMIT 1");
+
+record User(long Id, string Email, double Score);
+```
+
+Use a file database, or a shared in-memory one, with Dapper. Each open of `Data Source=:memory:` creates a new database, and Dapper closes the connections it opened.
+
+## Data sources and factories
+
+For dependency injection, `ZoneTreeSqlDataSource` is a `DbDataSource`, and `ZoneTreeSqlFactory.Instance` is a `DbProviderFactory`:
+
+```csharp
+using System.Data.Common;
+using ZoneTree.Sql;
+
+var dataSource = new ZoneTreeSqlDataSource("Data Source=data/app");
+using var connection = dataSource.OpenConnection();
+
+DbProviderFactories.RegisterFactory("ZoneTree.Sql", ZoneTreeSqlFactory.Instance);
+```
+
+## Batches
+
+`connection.CreateBatch()` returns a `DbBatch` that runs its commands in order. A batch opens no transaction of its own: inside the connection's transaction its commands commit with it, and outside one each commits on its own.
+
+## More
+
+- **Async methods** complete synchronously and return finished tasks, as Microsoft.Data.Sqlite's do.
+- **Schema collections:** `GetSchema` returns `MetaDataCollections`, `DataSourceInformation`, `DataTypes`, `Restrictions`, `ReservedWords`, `Tables`, `Columns`, `Views`, `Indexes`, `IndexColumns`, and `ForeignKeys`.
+- **Errors** are `ZoneTreeSqlException`, a `DbException`. [Errors](/docs/sql/native-api/#errors) lists the codes.
+
+<Panel class="p-0 zt-guide-next-panel" bodyClass="p-5">
+  <strong>Need the last bit of speed?</strong>
+  <p>
+    The native API skips the ADO.NET layer: typed binders and getters that do
+    not box, and UTF-8 reads without strings.
+  </p>
+  <Flex wrap="true" class="gap-3"
+    ><BtnLink
+      href="/docs/sql/native-api/"
+      tone="accent"
+      icon="tabler:arrow-right"
+      iconPosition="end"
+      >The native API</BtnLink></Flex>
+</Panel>

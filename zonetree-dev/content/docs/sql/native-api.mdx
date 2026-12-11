@@ -1,0 +1,244 @@
+---
+title: Native API
+description: Open ZoneTree.Sql databases and sessions, run and prepare statements, bind parameters, read typed values without allocations, run transactions with retries, handle errors, and register your own functions.
+---
+
+<SectionHeader
+  class="zt-guide-intro"
+  eyebrow="ZONETREE.SQL / NATIVE API"
+  title="Databases, sessions, and statements"
+  titleTag="h1"
+  titleId="sql-native-title"
+  subtitle="The native API is ZoneTree.Sql without the ADO.NET layer: typed binders and getters that do not box, prepared statements that keep their plans, and transactions that retry their conflicts."/>
+
+<Grid columns="1" columnsMd="3" class="gap-3 zt-guide-outcomes">
+  <Panel tone="accent" variant="surface" class="p-0" bodyClass="p-4"
+    ><strong>ZoneTreeSqlDatabase</strong>
+    <p>The storage, the catalog, and the settings. One per path in a process.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>ZoneTreeSqlSession</strong>
+    <p>A connection: transaction state and settings. One thread at a time.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>ZoneTreeSqlStatement</strong>
+    <p>A prepared statement. Bind, step, read, and run again.</p></Panel>
+</Grid>
+
+## Open a database
+
+`ZoneTreeSqlDatabase.Open` takes a directory, or options:
+
+```csharp
+using ZoneTree.Sql;
+
+// A directory, created when it does not exist.
+using var db = ZoneTreeSqlDatabase.Open("data/app");
+
+// The same, with options.
+using var orders = ZoneTreeSqlDatabase.Open(new ZoneTreeSqlOptions
+{
+    DataDirectory = "data/orders",
+    Synchronous = SynchronousMode.Full,
+    QueryMemoryLimit = 256L * 1024 * 1024,
+});
+
+// In memory: gone when it is disposed.
+using var scratch = ZoneTreeSqlDatabase.OpenInMemory();
+```
+
+Opening a path that is already open in the process returns the same database, counted by reference: the last `Dispose` closes it. Another process cannot open it while it is open. [Storage layouts](/docs/sql/transactions-and-storage/#storage-layouts) covers single-file and read-only databases.
+
+<ExpandablePanel title="ZoneTreeSqlOptions reference" class="zt-guide-reference">
+  <dl class="zt-guide-definitions">
+    <div><dt><code>DataDirectory</code></dt><dd>The database's directory, or its file with <code>SingleFile</code>.</dd></div>
+    <div><dt><code>SingleFile</code></dt><dd>Keep the whole database in one file. Default <code>false</code>.</dd></div>
+    <div><dt><code>InMemory</code></dt><dd>Keep the database in memory only.</dd></div>
+    <div><dt><code>ReadOnly</code></dt><dd>Open an existing database without changing it. Writes fail with <code>ReadOnly</code>.</dd></div>
+    <div><dt><code>Synchronous</code></dt><dd>How commits wait for the disk: <code>Off</code>, <code>Normal</code> (default), or <code>Full</code>. <code>Off</code> applies only here, when the database opens.</dd></div>
+    <div><dt><code>WriteConcurrency</code></dt><dd><code>Optimistic</code> (default): many writers. <code>Serialized</code>: one writer at a time, as in SQLite.</dd></div>
+    <div><dt><code>BusyTimeout</code></dt><dd>How long a statement retries conflicts or waits for locks. Default 5 seconds.</dd></div>
+    <div><dt><code>ForeignKeys</code></dt><dd>Enforce foreign keys. Default <code>true</code>.</dd></div>
+    <div><dt><code>AutoSyncInterval</code></dt><dd>Periodic WAL syncs, bounding what a power loss can take under <code>Normal</code>. Default zero: off.</dd></div>
+    <div><dt><code>QueryMemoryLimit</code></dt><dd>Bytes one statement may hold before sorts, aggregates, and joins spill to disk. Default 0: no limit.</dd></div>
+    <div><dt><code>TempDirectory</code></dt><dd>Where statements spill. Default: <code>temp</code> inside a directory database, else the system's temporary directory.</dd></div>
+    <div><dt><code>MaxDegreeOfParallelism</code></dt><dd>Threads a read-only query may scan with. Default: the processor count, up to 16. 1 turns parallel scans off.</dd></div>
+    <div><dt><code>ParallelScanThreshold</code></dt><dd>Stored records a scan must span before it runs in parallel. Default 100,000.</dd></div>
+    <div><dt><code>OutOfRowThreshold</code></dt><dd>The longest TEXT or BLOB a row holds inline. Longer values go out of row in 64 KiB chunks. Default 4096 bytes.</dd></div>
+    <div><dt><code>RowCacheSize</code></dt><dd>Rows and index entries kept for repeated point reads. Default 65,536; 0 turns the cache off.</dd></div>
+    <div><dt><code>ScanCacheBudget</code></dt><dd>Bytes one table scan may add to ZoneTree's block cache. Default: no limit.</dd></div>
+    <div><dt><code>PlanCacheCapacity</code></dt><dd>Statements kept in the database's plan cache. Default 4096.</dd></div>
+    <div><dt><code>MutableSegmentMaxItemCount</code></dt><dd>Records in the active memory segment before it moves toward disk. Default 1,000,000.</dd></div>
+    <div><dt><code>SparseArrayStepSize</code></dt><dd>Every n-th disk record kept in memory to narrow searches. Default 64.</dd></div>
+    <div><dt><code>IngestLargeTransactions</code></dt><dd>Large inserts, such as bulk loads and CREATE INDEX, merge straight into the disk segment at commit. Default <code>true</code>.</dd></div>
+    <div><dt><code>CompressDiskSegments</code>, <code>CompressionBlockSize</code></dt><dd>Zstd compression of disk segments, and its block size. Defaults <code>true</code> and 4 MiB.</dd></div>
+    <div><dt><code>KeyCacheSize</code>, <code>ValueCacheSize</code></dt><dd>Circular cache slots per disk segment part. Defaults 1024.</dd></div>
+    <div><dt><code>Logger</code></dt><dd>Receives ZoneTree's log messages.</dd></div>
+  </dl>
+</ExpandablePanel>
+
+## Sessions
+
+A session is a connection. It is cheap to open, and it is not thread-safe: use one per thread at a time, or one per unit of work.
+
+```csharp
+using var session = db.OpenSession();
+session.Synchronous = SynchronousMode.Full;   // This session's commits wait for the disk.
+```
+
+| Member | Purpose |
+| --- | --- |
+| `Execute(sql, values)` | Runs SQL and returns the number of rows it changed: 0 for DDL. A script runs every statement and returns the last one's count. |
+| `ExecuteScalar(sql, values)` | Returns the first column of the first row as a .NET value, or `null`. |
+| `Prepare(sql)`, `PrepareScript(sql)` | Prepare one statement, or each statement of a script. |
+| `BeginTransaction()`, `Commit()`, `Rollback()` | Run an explicit transaction. `InTransaction` tells whether one is open. |
+| `Execute(body, maxAttempts)` | Run a transaction body, commit it, and retry it on conflict. |
+| `Interrupt()` | Stop the statement that is running. |
+| `Synchronous`, `ForeignKeys`, `DeferForeignKeys`, `BusyTimeout`, `QueryMemoryLimit`, `ReadOnly`, `CaseSensitiveLike` | Settings, which start from the database's options. The matching PRAGMAs change them too. |
+| `LastInsertRowid`, `Changes`, `TotalChanges` | As SQLite's `last_insert_rowid()`, `changes()`, and `total_changes()`. |
+
+`Execute` and `ExecuteScalar` bind their values in order: to `?1`, `?2`, and so on, or to named parameters (`:name`, `@name`, `$name`) in the order they first appear.
+
+## Prepared statements
+
+A statement keeps its plan. Bind new values and run it again, without parsing or planning:
+
+```csharp
+using var insert = session.Prepare("INSERT INTO events (kind, at) VALUES (?1, ?2)");
+foreach (var e in events)
+{
+    insert.Bind(1, e.Kind);
+    insert.Bind(2, e.At);
+    insert.Execute();
+}
+
+using var recent = session.Prepare("SELECT id, kind, at FROM events WHERE at >= ?1 ORDER BY at");
+recent.Bind(1, DateTime.UtcNow.AddHours(-1));
+while (recent.Step())
+{
+    long id = recent.GetInt64(0);
+    ReadOnlySpan<byte> kind = recent.GetUtf8(1);   // UTF-8 straight from the row: no string.
+    DateTime at = recent.GetValue(2).TimestampValue;
+}
+recent.Reset();   // Ready to run again, with the same or new bindings.
+```
+
+- **Binding:** typed `Bind` overloads for `long`, `int`, `double`, `bool`, `decimal`, `Guid`, `DateTime`, `DateOnly`, `TimeOnly`, `string`, and `byte[]`; `Bind(name, value)` for named parameters, and `BindNull`. Binding does not box.
+- **Stepping:** `Step()` moves to the next row and returns `false` at the end. `Execute()` runs a statement to its end and returns the rows it changed.
+- **Plans outlive statements:** disposing a statement leaves its plan to the session, and the next statement with the same SQL takes it instead of planning again.
+- **Timeouts:** `Timeout` stops a statement that runs too long; `session.Interrupt()` stops it from another thread. Both raise `Interrupt`.
+
+| Getter | Reads |
+| --- | --- |
+| `GetInt64`, `GetInt32` | An integer. `GetInt32` throws `OverflowException` outside its range. |
+| `GetDouble`, `GetDecimal`, `GetBoolean` | A number or a boolean. |
+| `GetString` | Text, or any value as text. `null` for NULL. |
+| `GetUtf8` | Text as UTF-8 bytes that point into the row, without a copy. |
+| `GetBlob` | A copy of a BLOB's bytes. |
+| `GetValue` | The value itself, a `SqlValue`: `DateValue`, `TimeValue`, `TimestampValue`, `Guid`, `DecimalValue`, and more. |
+| `IsNull`, `GetName`, `GetColumnType`, `ColumnCount` | NULL checks and column metadata. |
+
+## Transactions
+
+A statement outside a transaction commits by itself, and retries its own conflicts for up to the busy timeout. For several statements, use a transaction. `Execute` runs a body in one, commits it, and runs the body again when another transaction committed a conflicting change first:
+
+```csharp
+void Transfer(long from, long to, long amount) => session.Execute(tx =>
+{
+    tx.Execute("UPDATE accounts SET balance = balance - ?2 WHERE id = ?1", from, amount);
+    tx.Execute("UPDATE accounts SET balance = balance + ?2 WHERE id = ?1", to, amount);
+});
+```
+
+A body that throws rolls the transaction back, and the exception reaches the caller. `Execute<T>` returns the body's result. For explicit control:
+
+```csharp
+session.BeginTransaction();
+try
+{
+    session.Execute("UPDATE accounts SET balance = 0 WHERE id = 1");
+    session.Commit();
+}
+catch
+{
+    if (session.InTransaction)
+        session.Rollback();
+    throw;
+}
+```
+
+SQL works too: `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `ROLLBACK TO`, `BEGIN READ ONLY`, and `BEGIN ISOLATION LEVEL SNAPSHOT`. [Transactions and storage](/docs/sql/transactions-and-storage/) explains isolation and conflicts.
+
+## Errors
+
+Every error is a `ZoneTreeSqlException`, an ADO.NET `DbException`. Its `Code` mirrors SQLite's result codes, and its message names the object, as SQLite's do:
+
+```csharp
+try
+{
+    session.Execute("INSERT INTO users (email) VALUES (?1)", "ada@example.com");
+}
+catch (ZoneTreeSqlException e) when (e.Constraint == ZoneTreeSqlConstraint.Unique)
+{
+    Console.WriteLine(e.Message);   // UNIQUE constraint failed: users.email
+}
+```
+
+| Code | Raised when |
+| --- | --- |
+| `Busy` | A conflicting transaction committed first, or a serialized writer waited past the busy timeout. Retry the transaction. |
+| `Constraint` | A constraint failed. `Constraint` tells which: `PrimaryKey`, `Unique`, `NotNull`, `Check`, `ForeignKey`, or `DataType`. |
+| `Error` | An SQL error: an unknown table, column, or function, or a type mismatch. A syntax error is a `SqlSyntaxException` with its `Line` and `Column`. |
+| `ReadOnly` | A write to a read-only database, session, or transaction. |
+| `Interrupt` | `Interrupt()`, a command's cancellation, or a timeout stopped the statement. |
+| `NoMem` | A statement held more rows than its memory limit allows and could not spill them. |
+| `Range` | A parameter index or name the statement does not have, or an integer or decimal overflow. |
+| `Schema` | The schema changed after the transaction began. Retry the transaction. |
+
+`IsTransient` is true for `Busy`, `Locked`, and `Schema`: the errors a retry can fix.
+
+## Your own functions
+
+Register scalar functions, aggregates, and collations written in C#:
+
+```csharp
+using ZoneTree.Sql.Types;
+
+db.CreateFunction("slugify", 1, SqlType.Text, args =>
+    args[0].IsNull ? SqlValue.Null : SqlValue.Text(args[0].TextValue.Trim().ToLowerInvariant().Replace(' ', '-')));
+
+// An aggregate that merges states runs in parallel over large tables.
+db.CreateAggregate<long>("bit_or", 1, SqlType.Integer,
+    seed: () => 0,
+    step: (state, args) => args[0].IsNull ? state : state | args[0].Int64,
+    result: state => SqlValue.Integer(state),
+    merge: (a, b) => a | b);
+
+ZoneTreeSqlDatabase.RegisterCollation("turkish", new CultureInfo("tr-TR").CompareInfo, CompareOptions.IgnoreCase);
+```
+
+```sql
+SELECT slugify('  Hello World ');               -- hello-world
+SELECT bit_or(flags) FROM items;                 -- every flag that any row sets
+CREATE TABLE cities (name TEXT COLLATE turkish);
+```
+
+- **Functions and aggregates** belong to the database that registers them. An aggregate also works as a window function. Functions can appear in CHECK constraints, generated columns, and partial-index conditions, but not in index expressions.
+- **Collations** are registered for the process. The catalog stores a collation by name, so register it, with the same order, before running statements on a database that uses it.
+
+## Maintenance
+
+ZoneTree merges segments in the background. `db.Checkpoint()` writes the memory segments to disk and waits for the merges; `VACUUM` also merges the disk segments into one. `db.IsMerging` tells whether a merge runs, and `db.CancelMerges()` stops the running merges. [Checkpoints, VACUUM, and backups](/docs/sql/transactions-and-storage/#checkpoints-vacuum-and-backups) has the details.
+
+<Panel class="p-0 zt-guide-next-panel" bodyClass="p-5">
+  <strong>Using ADO.NET or Dapper?</strong>
+  <p>
+    The ADO.NET provider runs on these same sessions, with connection strings,
+    readers, and transactions as .NET code expects them.
+  </p>
+  <Flex wrap="true" class="gap-3"
+    ><BtnLink
+      href="/docs/sql/ado-net/"
+      tone="accent"
+      icon="tabler:arrow-right"
+      iconPosition="end"
+      >ADO.NET and Dapper</BtnLink></Flex>
+</Panel>

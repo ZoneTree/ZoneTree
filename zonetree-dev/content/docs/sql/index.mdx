@@ -1,0 +1,243 @@
+---
+title: ZoneTree.Sql
+description: ZoneTree.Sql is an embedded SQL database for .NET built on ZoneTree. Write SQLite's SQL with strict types, run serializable transactions, and query through ADO.NET, Dapper, a native API, or the ztsql shell.
+layout:
+  fullWidth: true
+  showToc: false
+---
+
+<div class="zt-docs-overview">
+  <Grid
+    columns="1"
+    columnsLg="minmax(0, .9fr) minmax(0, 1.1fr)"
+    class="zt-docs-intro"
+    alignItems="center"
+  >
+    <header class="zt-docs-welcome">
+      <SectionHeader
+        eyebrow="EMBEDDED SQL FOR .NET"
+        title="ZoneTree.Sql documentation"
+        titleTag="h1"
+        titleId="sql-docs-title"
+        subtitle="An embedded SQL database built on ZoneTree. Write SQLite's SQL with strict types, keep each database in a directory or a single file, and query it from ADO.NET, Dapper, or a native API."/>
+      <Flex wrap="true" class="gap-3 zt-docs-actions">
+        <BtnLink
+          href="/docs/sql/getting-started/"
+          tone="accent"
+          icon="tabler:arrow-right"
+          iconPosition="end"
+          >Get started</BtnLink>
+        <BtnLink href="/docs/sql/sql-and-types/" variant="outline" tone="neutral"
+          >SQL and types</BtnLink>
+      </Flex>
+      <dl class="zt-docs-principles">
+        <div>
+          <dt>SQLite's SQL, strict types</dt>
+          <dd>
+            SQLite's grammar, functions, and PRAGMAs. Every column has one
+            type, as in SQLite's STRICT tables.
+          </dd>
+        </div>
+        <div>
+          <dt>Serializable by default</dt>
+          <dd>
+            Optimistic MVCC lets many writers commit at once. Readers never
+            wait for writers.
+          </dd>
+        </div>
+        <div>
+          <dt>One dependency</dt>
+          <dd>
+            The ZoneTree package, nothing else. AOT-compatible and trimmable,
+            for .NET 10 and .NET 11.
+          </dd>
+        </div>
+      </dl>
+    </header>
+
+    <Panel
+      class="p-0 zt-docs-example"
+      bodyClass="p-0 min-w-0"
+      aria-labelledby="sql-example-title"
+    >
+      <Flex align="center" justify="between" class="zt-docs-example-heading">
+        <h2 id="sql-example-title">
+          <Icon name="tabler:sql"/> Your first query
+        </h2>
+        <span>C# / .NET</span>
+      </Flex>
+      <div class="zt-docs-install">
+```sh
+dotnet add package ZoneTree.Sql
+```
+      </div>
+      <div class="zt-docs-example-code">
+```csharp
+using ZoneTree.Sql;
+
+using var db = ZoneTreeSqlDatabase.Open("data/shop");
+using var session = db.OpenSession();
+
+session.Execute("""
+    CREATE TABLE IF NOT EXISTS products (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        price DECIMAL(10, 2) NOT NULL)
+    """);
+session.Execute("INSERT INTO products (name, price) VALUES (?1, ?2)", "Keyboard", 49.90m);
+
+var total = (decimal)session.ExecuteScalar("SELECT sum(price) FROM products");
+```
+      </div>
+      <p class="zt-docs-example-note">
+        The database lives in <code>data/shop</code>. Open one session per
+        thread; the database serves them all.
+        <a href="/docs/sql/native-api/"
+          >The native API <Icon name="tabler:arrow-right"/></a>
+      </p>
+    </Panel>
+  </Grid>
+
+  <section class="zt-docs-section" aria-labelledby="sql-paths-title">
+    <SectionHeader
+      eyebrow="A PRACTICAL LEARNING PATH"
+      title="From a first table to a production database."
+      titleId="sql-paths-title"
+      subtitle="New to ZoneTree.Sql? Follow these three guides in order."/>
+    <Grid columns="1" columnsLg="3" class="gap-4 zt-docs-paths">
+      <DocCard
+        number="01 / FIRST RUN"
+        title="Create a database"
+        summary="Install the package, create a table, upsert rows, and run a prepared query. Then open the same data from Dapper and the ztsql shell."
+        href="/docs/sql/getting-started/"
+        icon="tabler:rocket"
+        label="Run the first example"/>
+      <DocCard
+        number="02 / THE LANGUAGE"
+        title="Write strict SQL"
+        summary="Learn the types, how literals and parameters adapt to them, how dates work, and where ZoneTree.Sql differs from SQLite."
+        href="/docs/sql/sql-and-types/"
+        icon="tabler:sql"
+        label="SQL and types"/>
+      <DocCard
+        number="03 / RELIABILITY"
+        title="Transactions and storage"
+        summary="Choose an isolation level, handle conflicts, decide what a commit survives, and back up a running database."
+        href="/docs/sql/transactions-and-storage/"
+        icon="tabler:shield-check"
+        label="Transactions and storage"/>
+    </Grid>
+  </section>
+
+  <section class="zt-docs-section" aria-labelledby="sql-guides-title">
+    <SectionHeader
+      eyebrow="FIND THE GUIDE FOR THE JOB"
+      title="What are you working on?"
+      titleId="sql-guides-title"
+      subtitle="Jump to the API, the SQL, or the operational task in front of you."/>
+    <Grid columns="1" columnsMd="2" columnsXl="3" class="gap-4 zt-docs-topics">
+      <Panel
+        bodyClass="p-5"
+        class="p-0 zt-docs-topic"
+        aria-labelledby="sql-connect-title"
+      >
+        <Icon name="tabler:plug-connected" class="zt-docs-topic-icon"/>
+        <h3 id="sql-connect-title">Connect from .NET</h3>
+        <p>Use the API that fits your code, from Dapper to zero-copy reads.</p>
+        <ul class="list-none p-0 m-0">
+          <li><a href="/docs/sql/ado-net/">ADO.NET connections and commands</a></li>
+          <li><a href="/docs/sql/ado-net/#dapper">Query with Dapper</a></li>
+          <li><a href="/docs/sql/native-api/#prepared-statements">Prepared statements and typed reads</a></li>
+          <li><a href="/docs/sql/native-api/#your-own-functions">Register your own functions</a></li>
+        </ul>
+      </Panel>
+      <Panel
+        bodyClass="p-5"
+        class="p-0 zt-docs-topic"
+        aria-labelledby="sql-language-title"
+      >
+        <Icon name="tabler:sql" class="zt-docs-topic-icon"/>
+        <h3 id="sql-language-title">Write SQL</h3>
+        <p>SQLite's SQL, with a type on every column.</p>
+        <ul class="list-none p-0 m-0">
+          <li><a href="/docs/sql/sql-and-types/#types">Types and their .NET values</a></li>
+          <li><a href="/docs/sql/sql-and-types/#dates-and-times">Dates, times, and CURRENT_TIMESTAMP</a></li>
+          <li><a href="/docs/sql/sql-and-types/#what-the-sql-covers">What the SQL covers</a></li>
+          <li><a href="/docs/sql/sql-and-types/#differences-from-sqlite">Differences from SQLite</a></li>
+        </ul>
+      </Panel>
+      <Panel
+        bodyClass="p-5"
+        class="p-0 zt-docs-topic"
+        aria-labelledby="sql-transactions-title"
+      >
+        <Icon name="tabler:arrows-exchange" class="zt-docs-topic-icon"/>
+        <h3 id="sql-transactions-title">Coordinate writes</h3>
+        <p>Many writers at once, every commit serializable.</p>
+        <ul class="list-none p-0 m-0">
+          <li><a href="/docs/sql/transactions-and-storage/#isolation">Serializable and snapshot isolation</a></li>
+          <li><a href="/docs/sql/transactions-and-storage/#conflicts-and-retries">Conflicts and retries</a></li>
+          <li><a href="/docs/sql/transactions-and-storage/#one-writer-at-a-time">One writer at a time, as in SQLite</a></li>
+        </ul>
+      </Panel>
+      <Panel
+        bodyClass="p-5"
+        class="p-0 zt-docs-topic"
+        aria-labelledby="sql-storage-title"
+      >
+        <Icon name="tabler:shield-check" class="zt-docs-topic-icon"/>
+        <h3 id="sql-storage-title">Keep data safe</h3>
+        <p>Decide what a commit survives and how you recover.</p>
+        <ul class="list-none p-0 m-0">
+          <li><a href="/docs/sql/transactions-and-storage/#durability">Commit durability</a></li>
+          <li><a href="/docs/sql/transactions-and-storage/#storage-layouts">Directory, single file, or memory</a></li>
+          <li><a href="/docs/sql/transactions-and-storage/#checkpoints-vacuum-and-backups">Checkpoints, VACUUM, and backups</a></li>
+        </ul>
+      </Panel>
+      <Panel
+        bodyClass="p-5"
+        class="p-0 zt-docs-topic"
+        aria-labelledby="sql-queries-title"
+      >
+        <Icon name="tabler:route" class="zt-docs-topic-icon"/>
+        <h3 id="sql-queries-title">Run queries well</h3>
+        <p>Read plans, use every core, and bound the memory.</p>
+        <ul class="list-none p-0 m-0">
+          <li><a href="/docs/sql/query-execution/#plans">EXPLAIN and EXPLAIN ANALYZE</a></li>
+          <li><a href="/docs/sql/query-execution/#parallel-queries">Parallel queries</a></li>
+          <li><a href="/docs/sql/query-execution/#memory-limits-and-spilling">Memory limits and spilling</a></li>
+        </ul>
+      </Panel>
+      <Panel
+        bodyClass="p-5"
+        class="p-0 zt-docs-topic"
+        aria-labelledby="sql-tools-title"
+      >
+        <Icon name="tabler:terminal-2" class="zt-docs-topic-icon"/>
+        <h3 id="sql-tools-title">Shell and measurements</h3>
+        <p>Work with a database by hand, and see how it compares.</p>
+        <ul class="list-none p-0 m-0">
+          <li><a href="/docs/sql/ztsql/">The ztsql shell</a></li>
+          <li><a href="/docs/sql/ztsql/#import-and-export">Import CSV, dump SQL</a></li>
+          <li><a href="/docs/sql/performance/">Performance against SQLite</a></li>
+        </ul>
+      </Panel>
+    </Grid>
+  </section>
+
+  <AlertBox
+    class="zt-guide-callout"
+    tone="accent"
+    title="ZoneTree.Sql or ZoneTree?"
+    icon="tabler:database"
+  >
+    <p>
+      Use ZoneTree directly when you design the keys yourself: a key-value
+      store, a queue, an event log, or an index with an access pattern you
+      control. Use ZoneTree.Sql when you want tables, secondary indexes, joins,
+      ad hoc queries, or code that already speaks ADO.NET. ZoneTree.Sql keeps
+      every table, index, and the catalog in one transactional ZoneTree, so a
+      commit spans all of them.
+    </p>
+  </AlertBox>
+</div>

@@ -1,0 +1,137 @@
+---
+title: Query Execution
+description: Read ZoneTree.Sql plans with EXPLAIN, EXPLAIN QUERY PLAN, and EXPLAIN ANALYZE. Keep statistics with ANALYZE, see which predicates use an index, and control parallel queries, memory limits, spilling, and caches.
+---
+
+<SectionHeader
+  class="zt-guide-intro"
+  eyebrow="ZONETREE.SQL / QUERY EXECUTION"
+  title="Plans, parallelism, and memory"
+  titleTag="h1"
+  titleId="sql-execution-title"
+  subtitle="ZoneTree.Sql plans each statement with statistics, runs queries in batches of rows over vectorized kernels, and splits large scans across cores. Read the plan, measure it, and bound what a statement may hold in memory."/>
+
+<Grid columns="1" columnsMd="3" class="gap-3 zt-guide-outcomes">
+  <Panel tone="accent" variant="surface" class="p-0" bodyClass="p-4"
+    ><strong>Cost-based plans</strong>
+    <p>Row counts and distinct values choose indexes, join order, and join methods.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>Vectorized</strong>
+    <p>Operators pass batches of rows; comparisons, arithmetic, and sums run as SIMD kernels.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>Parallel</strong>
+    <p>Aggregates, sorts, joins, and windows over large tables use every core.</p></Panel>
+</Grid>
+
+## Plans
+
+`EXPLAIN QUERY PLAN` shows how a statement will run, without running it. Through the APIs it returns SQLite's plan rows, `id`, `parent`, `notused`, and `detail`, and ztsql draws them as a tree:
+
+```sql
+EXPLAIN QUERY PLAN
+SELECT id, total FROM orders WHERE placed >= date('2026-12-25') ORDER BY placed;
+```
+
+<div class="zt-guide-output">
+```text
+QUERY PLAN
+└── TRIM
+    └── PROJECT (3 columns)
+        └── SEARCH orders USING INDEX orders_placed (1 columns)
+```
+</div>
+
+`SEARCH ... USING INDEX` reads a range of an index; `SCAN` reads a whole table. Here the index also delivers the rows in `placed` order, so the plan needs no sort. `EXPLAIN` without `QUERY PLAN` returns the same rows.
+
+### Measure a plan with EXPLAIN ANALYZE
+
+`EXPLAIN ANALYZE` runs the statement, changes included for `INSERT`, `UPDATE`, and `DELETE`, and shows each operator with the rows it returned, how many times it ran, and its time including its inputs:
+
+```sql
+EXPLAIN ANALYZE
+SELECT c.region, count(*), sum(o.total)
+FROM orders o JOIN customers c ON c.id = o.customer_id
+GROUP BY c.region ORDER BY 3 DESC;
+```
+
+<div class="zt-guide-output">
+```text
+QUERY PLAN
+├── SORT (rows=4 loops=1 time=97.62 ms)
+│   └── PROJECT (3 columns) (rows=4 loops=1 time=96.466 ms)
+│       └── HASH AGGREGATE (1 keys) (rows=4 loops=1 time=96.366 ms)
+│           └── HASH AGGREGATE (1 keys) (rows=96 loops=24 time=1052.436 ms)
+│               └── HASH JOIN INNER (1 keys) (rows=400000 loops=24 time=604.331 ms)
+│                   ├── SCAN orders (rows=400000 loops=24 time=511.785 ms)
+│                   └── SCAN customers (rows=1000 loops=1 time=2.449 ms)
+├── Planning time: 34.81 ms
+└── Execution time: 98.696 ms (4 rows)
+```
+</div>
+
+This query ran in parallel. `loops=24` shows 24 key ranges of `orders`, each scanned, joined, and aggregated on its own thread; the final aggregate merged their 96 partial groups into 4. Worker times add up, so they can exceed the statement's 98.7 ms. An operator that never ran shows `(never executed)`.
+
+## Statistics and join order
+
+`ANALYZE` stores each table's row count and, per column, its distinct values and NULLs. The planner uses them to choose access paths and to order joins. Run it after loading data, or when the data's shape changes.
+
+- **Join order:** joins of up to 10 tables are ordered by cost, over left-deep orders.
+- **Join methods:** an index join seeks the inner table when it has an index on the join key and the outer side is small, as in most OLTP joins. Otherwise a hash join builds on the smaller side and pushes a Bloom filter into the other side's scan. Inputs that arrive ordered on the key can merge.
+- **Subqueries:** an uncorrelated subquery runs once per execution, and an `IN` subquery with few rows seeks the table by its values. `EXISTS` stops at the first row.
+- **Plan reuse:** a prepared statement keeps its plan, and a new statement with the same SQL in the session takes a disposed statement's plan, buffers included.
+
+## Indexes the planner uses
+
+A predicate can use an index when it compares a leading key column with a value that is fixed for the statement:
+
+| Predicate | Index use |
+| --- | --- |
+| `a = 5`, `a IN (1, 2, 3)`, `a IS NULL` | Seek each value |
+| `a > 5`, `a BETWEEN 1 AND 9`, `a >= ?1` | Read a range |
+| `a = 5 AND b > 2` on an index `(a, b)` | Seek the prefix, then read a range |
+| `a > datetime('now', '-1 day')` | Read a range: `'now'` is fixed for the statement |
+| `lower(email) = ?1` on an index on `lower(email)` | Seek the expression index |
+| `ORDER BY a` on an index `(a)` | Read in index order, with no sort |
+
+Values fixed for a statement are constants, parameters, columns of an enclosing query, and the date and time functions. `random()` is not one. A covering index, with `INCLUDE` columns or every column the query needs, answers without reading the table. A partial index serves the queries whose `WHERE` implies the index's.
+
+## Parallel queries
+
+A query that runs in a read-only transaction, which includes any `SELECT` outside a transaction, splits large scans into key ranges and runs them on several threads:
+
+- **What runs in parallel:** aggregates (`GROUP BY`, `count(DISTINCT)`), sorts and top-N, hash-join probes and builds, window partitions, `IN` subqueries, and `CREATE INDEX` scans.
+- **Same results:** ranges merge in key order, and sorts are stable, so a parallel result equals the serial one, ties included.
+- **When:** a scan must span `ParallelScanThreshold` stored records, 100,000 by default. `MaxDegreeOfParallelism` caps the threads, by default at the processor count or 16, whichever is lower. Set it to 1 to turn parallel queries off.
+
+A query inside a read-write transaction runs on one thread.
+
+## Memory limits and spilling
+
+By default a statement may hold as many rows in memory as it needs. To bound it, set a limit in bytes per statement execution:
+
+```sql
+PRAGMA query_memory_limit = 268435456;   -- 256 MiB for this session
+```
+
+The same limit is `Query Memory Limit` in a connection string, or `QueryMemoryLimit` on the options and the session. Past the limit, sorts, hash aggregates, hash joins, `DISTINCT`, and set operations spill to temporary files and return the same results. Other operators that would hold more rows fail the statement with `NoMem`. Spill files go to `Temp Directory`, by default `temp` inside a directory database, and are deleted when their statement ends.
+
+## Caches
+
+- **Row cache:** rows and index entries that read-only statements fetch by key stay cached for the next read. `RowCacheSize` sets its slots, 65,536 by default; 0 turns it off.
+- **Block cache:** table scans keep ZoneTree's decompressed blocks until they sit idle for a minute, so a repeated scan skips the decompression. `ScanCacheBudget` caps what one scan may add.
+- **Plan cache:** `PlanCacheCapacity` statements, 4,096 by default.
+
+<Panel class="p-0 zt-guide-next-panel" bodyClass="p-5">
+  <strong>See it in numbers</strong>
+  <p>
+    How these choices measure against SQLite, workload by workload, and where
+    SQLite is still ahead.
+  </p>
+  <Flex wrap="true" class="gap-3"
+    ><BtnLink
+      href="/docs/sql/performance/"
+      tone="accent"
+      icon="tabler:arrow-right"
+      iconPosition="end"
+      >Performance</BtnLink></Flex>
+</Panel>

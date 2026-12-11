@@ -1,0 +1,131 @@
+---
+title: ZoneTree.Sql Performance
+description: How ZoneTree.Sql compares with SQLite on OLTP, transaction, analytics, and TPC-H-derived workloads, measured like for like, where SQLite is still ahead, and what makes the difference.
+nav:
+  title: Performance
+---
+
+<SectionHeader
+  class="zt-guide-intro"
+  eyebrow="ZONETREE.SQL / PERFORMANCE"
+  title="Measured against SQLite"
+  titleTag="h1"
+  titleId="sql-performance-title"
+  subtitle="ZoneTree.Sql and SQLite run the same workloads on the same machine and data, through the same kind of API, at the same durability. Above 1x, ZoneTree.Sql is faster."/>
+
+<Grid columns="1" columnsMd="3" class="gap-3 zt-guide-outcomes">
+  <Panel tone="accent" variant="surface" class="p-0" bodyClass="p-4"
+    ><strong>Commits</strong>
+    <p>Autocommit inserts, updates, and deletes 18 to 34 times faster.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>Reads</strong>
+    <p>Point reads 1.5 times faster on one thread, 4.7 times on 16.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>Analytics</strong>
+    <p>3.8 to 69 times faster, and every TPC-H-derived query faster.</p></Panel>
+</Grid>
+
+## How it was measured
+
+- **Machine:** Intel Core Ultra 7 265KF (20 cores), 62 GB RAM, NVMe SSD, Linux, .NET 11 with server GC.
+- **Like for like:** each comparison uses the same API layer on both sides: the native API against raw SQLitePCLRaw calls, the ADO.NET provider against Microsoft.Data.Sqlite, and Dapper against Dapper. Results carry equal checksums.
+- **Durability:** SQLite runs in WAL mode with `synchronous=NORMAL`, a 1 GB page cache, and memory-mapped I/O. ZoneTree.Sql runs with its defaults, which are equally durable. The durable-insert workload runs both at `synchronous=FULL`.
+- **Runs:** one pass on an idle machine on 2026-12-03, best of several runs, with the engine changes that ZoneTree 2.2.1 released.
+
+[perf.md](https://github.com/ZoneTree/ZoneTree.Sql/blob/main/docs/perf.md) has every workload, its settings, and the commands that rerun it with `benchmarks/ZoneTree.Sql.Benchmarks`.
+
+## Reads and writes
+
+A profile table of 1M rows with three secondary indexes, 100,000 operations per workload:
+
+| Workload | Native vs raw SQLite | ADO.NET vs Microsoft.Data.Sqlite | Dapper vs Dapper |
+| --- | ---: | ---: | ---: |
+| Point select by primary key | 1.49x | 1.51x | 2.73x |
+| Point select by unique index | 1.16x | 1.24x | 1.55x |
+| Index range, `LIMIT 50` | 2.51x | 3.66x | 3.38x |
+| Point select by primary key, 16 threads | 4.70x | 4.79x | 2.89x |
+| Index range, `LIMIT 50`, 16 threads | 9.01x | 9.47x | 2.41x |
+| Autocommit insert, 3 indexes | 21.4x | 19.0x | 16.8x |
+| Autocommit update of an indexed column | 17.9x | 16.5x | 15.3x |
+| Autocommit delete by primary key | 33.9x | 32.1x | 30.7x |
+| Bulk insert in one transaction | 1.03x | 1.23x | 2.09x |
+
+## Transactions and durability
+
+1M rows, 100,000 operations, native API:
+
+| Workload | ZoneTree.Sql | SQLite | Faster by |
+| --- | ---: | ---: | ---: |
+| Bank transfer (read 2 rows, update 2), 1 thread | 117,698 ops/s | 23,995 ops/s | 4.91x |
+| Bank transfer, 16 threads | 177,601 ops/s | 61,875 ops/s | 2.87x |
+| TPC-C-like new-order and payment, 1 thread | 20,091 ops/s | 2,463 ops/s | 8.16x |
+| TPC-C-like new-order and payment, 16 threads | 41,419 ops/s | 11,444 ops/s | 3.62x |
+| Durable autocommit insert (`synchronous=FULL`), 1 thread | 293 ops/s | 126 ops/s | 2.32x |
+| Durable autocommit insert (`synchronous=FULL`), 16 threads | 2,145 ops/s | 123 ops/s | 17.4x |
+| 95% reads, 5% writes, 16 threads | 2,143,591 ops/s | 326,584 ops/s | 6.56x |
+| 50% reads, 50% writes, 16 threads | 467,624 ops/s | 176,635 ops/s | 2.65x |
+| Hot-row counters (10 rows), 1 thread | 455,088 ops/s | 30,278 ops/s | 15.0x |
+| Hot-row counters (10 rows), 16 threads | 284,490 ops/s | 82,915 ops/s | 3.43x |
+| `CREATE INDEX` on 1M rows | 337.0 ms | 508.5 ms | 1.51x |
+| `DROP TABLE` of 1M rows | 3.0 ms | 28.6 ms | 9.46x |
+
+Concurrent durable commits share their disk syncs, which is why 16 threads at `synchronous=FULL` commit 17 times faster.
+
+## Analytics
+
+A 2M-row fact table and a 100,000-row dimension, after a warm-up run:
+
+| Workload | ZoneTree.Sql | SQLite | Faster by |
+| --- | ---: | ---: | ---: |
+| `count`, `sum`, `avg`, `min`, `max` | 9.0 ms | 103.6 ms | 11.6x |
+| `GROUP BY` into 10 groups | 9.6 ms | 666.3 ms | 69.4x |
+| `GROUP BY` into 200,000 groups | 42.9 ms | 950.1 ms | 22.2x |
+| Top 100 by a column | 10.1 ms | 51.2 ms | 5.1x |
+| Full sort of 1M rows | 141.8 ms | 533.1 ms | 3.8x |
+| Fact-dimension join, filter, `GROUP BY` | 25.2 ms | 558.3 ms | 22.2x |
+| `count(DISTINCT)` | 19.3 ms | 382.8 ms | 19.8x |
+| `row_number() OVER (PARTITION BY ... ORDER BY ...)` | 399.6 ms | 1,514.2 ms | 3.8x |
+| `LIKE 'prefix%'` | 13.4 ms | 57.1 ms | 4.3x |
+| `LIKE '%infix%'` | 15.9 ms | 72.8 ms | 4.6x |
+
+On a TPC-H-derived benchmark at scale factor 1 (6M `lineitem` rows), all 22 queries run faster than on SQLite, from 1.66x (Q16) to 970x (Q7, where SQLite runs nested loops over `lineitem`). The 22 queries take 1.4 s against SQLite's 80.8 s: 58 times faster, and 10.1 times without Q7. At scale factor 10 (60M rows), the queries other than Q7 run 84 times faster in total. The results are TPC-H-derived, not official TPC-H results.
+
+## Where SQLite is ahead
+
+| Measurement | ZoneTree.Sql | SQLite |
+| --- | ---: | ---: |
+| Open a 1M-row database and run one point query | 17.4 ms | under 0.1 ms |
+| Reopen after the process is killed, 1M rows | 250 ms | 0.4 ms |
+| A new process that opens, queries once, and exits (JIT) | 252.6 ms | 22.9 ms |
+| The same, as a Native AOT executable | 33 ms | 4 ms |
+| Peak memory while loading 1M rows | 810 MB | 269 MB |
+| Disk right after loading 1M rows | 306 MB | 194 MB |
+| `DELETE` of all 1M rows, 3 indexes | 49.5 ms | 35.1 ms |
+| Loading 2M rows in one transaction | 3.6 s | 1.1 s |
+
+- **Opening a large database, and recovery after a crash**, which replays the log into the memory segment, are one-time costs SQLite does not have.
+- **Peak memory** is ZoneTree's memory segment, which holds up to 1M records by default (`MutableSegmentMaxItemCount`).
+- **Disk** settles below SQLite's once the segments merge: 102 MB against 178 MB.
+- **Bulk loads** range from about even, 444,000 rows per second against SQLite's 431,000 in the 1M-row profile load, to 3.3 times slower in the 2M-row analytics load. After the 1M-row load, merging its memory segments to disk takes 2.6 s, against SQLite's 10 ms.
+
+## What makes the difference
+
+- **Commits append records.** A commit appends its records to ZoneTree's write-ahead log and memory segment, where SQLite writes every B-tree page it changed, in the table and in each index.
+- **Optimistic MVCC.** Writers do not lock each other out, and readers never wait, so throughput grows with threads where SQLite serializes on its locks.
+- **Vectorized, parallel queries.** Operators pass batches of rows through SIMD kernels, and large scans split into key ranges across cores.
+- **Cheap point reads.** Key-prefix searches, a sparse array of every 64th disk key, and a row cache in front of them.
+
+<Panel class="p-0 zt-guide-next-panel" bodyClass="p-5">
+  <strong>Try it on your data</strong>
+  <p>
+    Create a database, load a table, and read its plans with
+    <code>EXPLAIN ANALYZE</code>.
+  </p>
+  <Flex wrap="true" class="gap-3"
+    ><BtnLink
+      href="/docs/sql/getting-started/"
+      tone="accent"
+      icon="tabler:arrow-right"
+      iconPosition="end"
+      >Get started</BtnLink></Flex>
+</Panel>

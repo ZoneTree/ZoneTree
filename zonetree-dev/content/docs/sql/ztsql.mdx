@@ -1,0 +1,147 @@
+---
+title: The ztsql Shell
+description: Install ztsql, the shell for ZoneTree.Sql databases, as a native .NET tool or a download. Open databases, run SQL and scripts, import CSV, dump SQL, and format results as tables, CSV, JSON, or Markdown.
+---
+
+<SectionHeader
+  class="zt-guide-intro"
+  eyebrow="ZONETREE.SQL / SHELL"
+  title="The ztsql shell"
+  titleTag="h1"
+  titleId="sql-ztsql-title"
+  subtitle="ztsql opens a ZoneTree.Sql database and runs SQL against it: interactively, from the command line, or from scripts. It is a native executable that starts in milliseconds."/>
+
+<Grid columns="1" columnsMd="3" class="gap-3 zt-guide-outcomes">
+  <Panel tone="accent" variant="surface" class="p-0" bodyClass="p-4"
+    ><strong>Interactive</strong>
+    <p>Multi-line editing, completion of tables, columns, and keywords, and searchable history.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>Scriptable</strong>
+    <p>Run SQL from arguments, files, or standard input, and write CSV, JSON, or SQL.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>Native</strong>
+    <p>A Native AOT executable on Linux, macOS, and Windows. No .NET runtime needed.</p></Panel>
+</Grid>
+
+## Install
+
+ztsql is a native .NET tool:
+
+```sh
+dotnet tool install -g ZoneTree.Sql.Cli
+```
+
+On Linux (x64 and Arm64, glibc 2.39 or later), macOS (Intel and Apple silicon), and Windows (x64) it installs a native executable. Other platforms get a build that runs on .NET 11. Installing takes the .NET 10 SDK or later.
+
+The [GitHub releases](https://github.com/ZoneTree/ZoneTree.Sql/releases) also carry the native executables, which need no .NET at all. On macOS, a downloaded `ztsql` runs after `xattr -d com.apple.quarantine ztsql`, since it is not notarized.
+
+## Open a database
+
+```sh
+ztsql data/shop                 # Open data/shop, creating it when the directory is new or empty
+ztsql                           # An in-memory database
+ztsql --readonly data/shop      # Open without changing anything
+```
+
+The prompt shows the database's name, `shop ❯`, with `(tx)` while a transaction is open. End a statement with `;` and press Enter to run it. `.help` lists the commands, and `.info` shows where the database is and what it holds.
+
+## Run SQL from the command line
+
+SQL arguments run and exit, which makes ztsql a tool for scripts:
+
+```sh
+ztsql data/shop "SELECT * FROM products LIMIT 5"       # Run a query and exit
+ztsql data/shop -f schema.sql                          # Run a script; -f - reads standard input
+ztsql data/shop --csv "SELECT * FROM products" > products.csv
+ztsql data/shop -c ".import products.csv"              # Load a CSV file into a new table
+ztsql data/shop -c .dump > shop.sql                    # Back up as SQL
+ztsql data/shop -c "SELECT count(*) FROM products" -i  # Run, then stay in the shell
+```
+
+A failed statement prints its error, with the position marked, and ztsql goes on; it exits with code 1 at the end. `--bail` stops at the first error.
+
+<ExpandablePanel title="Options" class="zt-guide-reference">
+  <dl class="zt-guide-definitions">
+    <div><dt><code>-c, --command SQL</code></dt><dd>Run SQL or a dot command, then exit. Repeatable.</dd></div>
+    <div><dt><code>-f, --file FILE</code></dt><dd>Run a script of SQL and dot commands. <code>-</code> reads standard input.</dd></div>
+    <div><dt><code>-i, --interactive</code></dt><dd>Start the shell after <code>-c</code> and <code>-f</code>.</dd></div>
+    <div><dt><code>-m, --mode MODE</code></dt><dd>Output mode: <code>table</code>, <code>ascii</code>, <code>markdown</code>, <code>csv</code>, <code>tsv</code>, <code>json</code>, <code>jsonl</code>, <code>line</code>, <code>list</code>, or <code>insert</code>. <code>--csv</code>, <code>--json</code>, and the others are shortcuts.</dd></div>
+    <div><dt><code>-r, --readonly</code></dt><dd>Open the database read-only.</dd></div>
+    <div><dt><code>--memory</code></dt><dd>Use an in-memory database.</dd></div>
+    <div><dt><code>--sync MODE</code></dt><dd>Commit durability: <code>off</code>, <code>normal</code> (default), or <code>full</code>.</dd></div>
+    <div><dt><code>--bail</code></dt><dd>Stop at the first error.</dd></div>
+    <div><dt><code>--no-header</code></dt><dd>CSV, TSV, and list output without column names.</dd></div>
+    <div><dt><code>--color</code>, <code>--no-color</code></dt><dd>Force colors on or off. <code>NO_COLOR</code> is honored.</dd></div>
+    <div><dt><code>--ascii</code></dt><dd>Draw tables and symbols with ASCII only.</dd></div>
+    <div><dt><code>-q, --quiet</code></dt><dd>No banner, status lines, or timings.</dd></div>
+    <div><dt><code>-v, --version</code>, <code>-h, --help</code></dt><dd>Show the version, or the help.</dd></div>
+  </dl>
+</ExpandablePanel>
+
+## Dot commands
+
+| Command | Does |
+| --- | --- |
+| `.tables [PATTERN]` | List tables and views |
+| `.schema [PATTERN]` | Show `CREATE` statements |
+| `.describe NAME` | Show a table's columns, keys, and indexes |
+| `.indexes [TABLE]` | List indexes |
+| `.mode [MODE] [TABLE]` | Set the output mode; `insert` writes `INSERT` statements for `TABLE` |
+| `.maxrows [N]` | Rows a table shows; the middle is elided. 0 shows all |
+| `.types on\|off` | Show column types under table headers |
+| `.headers on\|off` | Column names in CSV, TSV, and list output |
+| `.nullvalue TEXT` | Text shown for NULL |
+| `.timer on\|off` | Show how long statements take |
+| `.output [FILE]`, `.once FILE` | Write results to a file: every result, or only the next |
+| `.read FILE` | Run the SQL and commands in a file |
+| `.import FILE [TABLE]` | Load a CSV or TSV file; a new table gets inferred types |
+| `.dump [TABLE]` | Print the database, or a table, as SQL |
+| `.open DIRECTORY` | Close this database and open another; `:memory:` for none |
+| `.info` | Show where the database is and what it holds |
+| `.checkpoint` | Move memory segments to disk |
+| `.echo on\|off`, `.bail on\|off` | Print statements before running them; stop a script at its first error |
+| `.history [N]`, `.clear` | Show recent inputs; clear the screen |
+| `.help [COMMAND]`, `.exit [CODE]` | Show the commands, or one; leave the shell |
+
+## Keys
+
+| Key | Does |
+| --- | --- |
+| Enter | Run the input once it ends with `;` |
+| Alt+Enter | Start a new line |
+| Tab | Complete tables, columns, keywords, commands, and files |
+| Up / Down | Walk the history; with text typed, only the entries that start with it |
+| Right / End | Take the grey suggestion from history |
+| Ctrl+R | Search the history |
+| Ctrl+C | Cancel the input. Ctrl+D or `.exit` leaves |
+
+The history lives in `~/.ztsql_history`, or in the file `ZTSQL_HISTORY` names.
+
+## Import and export
+
+`.import` loads a CSV or TSV file. A new table takes its name from the file and gets a type per column, inferred from the values:
+
+```text
+shop ❯ .import products.csv
+shop ❯ .schema products
+CREATE TABLE products (id INTEGER, name TEXT, price REAL, added DATE, active BOOLEAN);
+```
+
+To export, combine an output mode with `.output` or a shell redirect: `--csv`, `--json`, `--mode markdown`, or `.mode insert products` for SQL `INSERT` statements. `.dump` writes the schema and the rows of the whole database, or one table, as SQL that rebuilds it.
+
+## Read plans
+
+`EXPLAIN`, `EXPLAIN QUERY PLAN`, and `EXPLAIN ANALYZE` print their plans as trees:
+
+```text
+shop ❯ EXPLAIN ANALYZE SELECT customer, sum(total) FROM orders GROUP BY customer;
+QUERY PLAN
+├── PROJECT (2 columns) (rows=3 loops=1 time=0.227 ms)
+│   └── HASH AGGREGATE (1 keys) (rows=3 loops=1 time=0.227 ms)
+│       └── HASH AGGREGATE (1 keys) (rows=3 loops=1 time=0.213 ms)
+│           └── SCAN orders (rows=5 loops=1 time=0.171 ms)
+├── Planning time: 0.075 ms
+└── Execution time: 0.28 ms (3 rows)
+```
+
+[Query execution](/docs/sql/query-execution/#plans) explains how to read them.
