@@ -59,7 +59,8 @@ public sealed unsafe partial class CompressedFileStream : Stream, IDisposable
 
   readonly IFileStream TailStream;
 
-  readonly bool UseMemoryMappedTail;
+  // Turned off when the tail's stream declines a mapping.
+  bool UseMemoryMappedTail;
 
   volatile DecompressedBlock TailBlock;
 
@@ -178,7 +179,7 @@ public sealed unsafe partial class CompressedFileStream : Stream, IDisposable
   /// <param name="compressionMethod">The compression method of a new file.</param>
   /// <param name="compressionLevel">The compression level.</param>
   /// <param name="useMemoryMappedTail">
-  /// Maps the tail file into memory if it is a local file.
+  /// Maps the tail file into memory if its stream can map it: a local file, or a file of a single-file container.
   /// Disabling it costs a system call per write.
   /// </param>
   public CompressedFileStream(
@@ -206,7 +207,7 @@ public sealed unsafe partial class CompressedFileStream : Stream, IDisposable
         FileMode.OpenOrCreate,
         FileAccess.ReadWrite,
         FileShare.None, 0);
-    UseMemoryMappedTail = useMemoryMappedTail && TailStream is LocalFileStream;
+    UseMemoryMappedTail = useMemoryMappedTail && TailStream is IMappableFileStream;
 
     BinaryReader = new BinaryReader(FileStream.ToStream(), Encoding.UTF8, true);
     BinaryWriter = new BinaryWriter(FileStream.ToStream(), Encoding.UTF8, true);
