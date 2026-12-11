@@ -156,7 +156,9 @@ public sealed class MvccIteratorCallTests
     var ending = new ManualResetEventSlim();
     var started = new CountdownEvent(8);
     var failures = 0;
-    var workers = Enumerable.Range(0, 8).Select(_ => Task.Run(() =>
+    // The workers never block, so each needs a thread of its own: on four cores, the thread
+    // pool may not add threads for the ones still queued behind four spinning workers.
+    var workers = Enumerable.Range(0, 8).Select(_ => Task.Factory.StartNew(() =>
     {
       try
       {
@@ -206,7 +208,7 @@ public sealed class MvccIteratorCallTests
         Interlocked.Increment(ref failures);
         throw;
       }
-    })).ToArray();
+    }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
     Assert.That(started.Wait(TimeSpan.FromSeconds(10)), Is.True);
     Thread.Sleep(50);
     ending.Set();
