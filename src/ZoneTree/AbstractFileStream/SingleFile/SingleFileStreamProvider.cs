@@ -21,7 +21,10 @@ namespace ZoneTree.AbstractFileStream.SingleFile;
 /// <b>Metadata</b> changes are journal records: creating, deleting and renaming files, directories, extent changes
 /// and lengths. Each operation is one record with a checksum, so after a crash it happened completely or not at all.
 /// A record reaches the operating system before the operation returns, as a file system's metadata does, so a crash
-/// of the process loses no completed operation, as on a local disk.
+/// of the process loses no completed operation, as on a local disk. A file's new length is recorded when its stream
+/// flushes or closes, so a crash of the process keeps the bytes written up to then; unlike a
+/// <see cref="FileStream"/>, a buffered stream does not keep the bytes it wrote to the container when its buffer
+/// filled.
 /// </para>
 /// <para>
 /// <b>Lengths</b> come in two kinds. A length record states a length whose bytes were durable when it was written.
@@ -33,8 +36,9 @@ namespace ZoneTree.AbstractFileStream.SingleFile;
 /// <para>
 /// <b>Durability</b> follows the local file system: <see cref="SyncDirectory"/> makes every completed metadata
 /// change durable, and <see cref="IFileStream.Flush(bool)"/> makes the file's data durable together with every
-/// record about the file, including its name. Records become durable in groups, a group per sync, and recovery
-/// replays a prefix of the records.
+/// record about its length, extents and creation. A rename or a replace is durable after <see cref="SyncDirectory"/>,
+/// as on a local file system. Records become durable in groups, a group per sync, and recovery replays a prefix of
+/// the records.
 /// </para>
 /// <para>
 /// <b>Free space</b>: a deleted or truncated file's extents become free once the record that releases them is

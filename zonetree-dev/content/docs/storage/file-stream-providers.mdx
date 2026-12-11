@@ -82,9 +82,12 @@ Dispose the trees before the container. A second process that opens the containe
 
 - **Crash safety.** Each metadata operation (create, delete, rename, replace, directories, extents, lengths) is
   one checksummed journal record, so after a crash it happened completely or not at all. Records reach the
-  operating system before an operation returns, so a crash of the process loses nothing a local disk would keep.
-  `SyncDirectory` makes every completed operation durable, and `Flush(true)` makes a file's data durable together
-  with its length and name. After a power loss, a file never shows bytes it did not write: an appended length is
+  operating system before an operation returns, so a crash of the process loses no completed operation. A file's
+  new length is recorded when its stream flushes or closes, so a crash of the process keeps the bytes written up
+  to then. A buffered stream differs from a `FileStream` here: it does not keep the bytes it wrote to the container
+  when its buffer filled. `SyncDirectory` makes every completed operation durable, and `Flush(true)` makes a file's
+  data durable together with its length and its creation. A rename or replace is durable after `SyncDirectory`, as
+  on a local file system. After a power loss, a file never shows bytes it did not write: an appended length is
   trusted only while the appended bytes match the hash its journal record holds.
 - **Cost of a sync.** One physical file means one sync can wait for other files' unsynced data. When other files
   have much of it, a sync of a small file instead syncs that file's range by itself (on Linux, `msync` over a
