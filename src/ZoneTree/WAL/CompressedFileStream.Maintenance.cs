@@ -236,6 +236,7 @@ public sealed unsafe partial class CompressedFileStream
         }
         SyncTailFile();
         FileStream.SetLength(physicalPosition);
+        ValidatedMainLength = Math.Min(ValidatedMainLength, physicalPosition);
         SyncMainFile();
         _length = truncatedLength;
         break;

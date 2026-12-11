@@ -35,18 +35,24 @@ public sealed class MetaWalCrashRecoveryTests
     if (Directory.Exists(dataPath))
       Directory.Delete(dataPath, true);
 
+    var metaWalPath = Path.Combine(dataPath, "0.meta.wal");
+    var metaFilePath = Path.Combine(dataPath, "0.json");
+    byte[] metaWal;
+    byte[] metaFile;
     using (var zoneTree = OpenOrCreate(dataPath))
     {
       for (var key = 1; key <= 100; ++key)
         zoneTree.Upsert(key, key);
       zoneTree.Maintenance.MoveMutableSegmentForward();
+      // A clean close saves the metadata and empties the meta WAL; the crash comes before it.
+      metaWal = File.ReadAllBytes(metaWalPath);
+      metaFile = File.ReadAllBytes(metaFilePath);
     }
+    File.WriteAllBytes(metaFilePath, metaFile);
 
     // Drop the last meta WAL record, NewMutableSegment,
     // as a crash right after EnqueueReadOnlySegment leaves it.
-    var metaWalPath = Path.Combine(dataPath, "0.meta.wal");
     var recordSize = Unsafe.SizeOf<MetaWalRecord>();
-    var metaWal = File.ReadAllBytes(metaWalPath);
     Assert.That(metaWal.Length % recordSize, Is.Zero);
     Assert.That(metaWal.Length, Is.GreaterThanOrEqualTo(2 * recordSize));
     var enqueueRecord = BinarySerializerHelper
