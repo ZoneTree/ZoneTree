@@ -101,7 +101,7 @@ internal readonly record struct SharedWalRecord(
     BinaryPrimitives.WriteInt32LittleEndian(bytes[36..], valueLength);
   }
 
-  internal static SharedWalRecord Read(CompressedFileStream stream)
+  internal static SharedWalRecord Read(CompressedFileStream stream, SharedWalRecordArena arena)
   {
     Span<byte> header = stackalloc byte[HeaderSize];
     ReadExactly(stream, header);
@@ -114,17 +114,17 @@ internal readonly record struct SharedWalRecord(
         keyLength < 0 || valueLength < 0 || bodyLength > int.MaxValue ||
         bodyLength + sizeof(ulong) > stream.Length - stream.Position)
       throw new InvalidDataException("Invalid shared WAL record header.");
-    var body = new byte[(int)bodyLength];
-    ReadExactly(stream, body);
+    var body = arena.Allocate((int)bodyLength);
+    ReadExactly(stream, body.Span);
     Span<byte> footer = stackalloc byte[sizeof(ulong)];
     ReadExactly(stream, footer);
-    if (BinaryPrimitives.ReadUInt64LittleEndian(footer) != Checksum(header, body))
+    if (BinaryPrimitives.ReadUInt64LittleEndian(footer) != Checksum(header, body.Span))
       throw new InvalidDataException("Invalid shared WAL record checksum.");
     return new(kind,
         BinaryPrimitives.ReadInt64LittleEndian(header[8..]),
         BinaryPrimitives.ReadInt64LittleEndian(header[16..]),
         BinaryPrimitives.ReadInt64LittleEndian(header[24..]),
-        body.AsMemory(0, keyLength), body.AsMemory(keyLength, valueLength));
+        body[..keyLength], body.Slice(keyLength, valueLength));
   }
 
   // The checksum of a record read as a header and a body, the one WriteChecksum writes for the whole record.
@@ -147,4 +147,83 @@ internal readonly record struct SharedWalRecord(
       bytes = bytes[count..];
     }
   }
+}
+
+/// <summary>
+/// Hands out the bodies of the records that a recovery reads from a few large arrays. A
+/// recovery keeps every record until the tree loads its segments, and the garbage collector
+/// marks and moves millions of small arrays at a much higher cost than a few large ones.
+/// </summary>
+/// <remarks>
+/// A deserializer copies the bytes it keeps, so a block lives only while records refer to it.
+/// </remarks>
+internal sealed class SharedWalRecordArena
+{
+  // Large enough for the large object heap, which does not move it.
+  const int BlockSize = 1 << 20;
+
+  // A larger body gets its own array, so a block wastes at most this much at its end.
+  const int MaximumSharedLength = BlockSize / 16;
+
+  byte[] Block;
+
+  int Used;
+
+  internal Memory<byte> Allocate(int length)
+  {
+    if (length > MaximumSharedLength)
+      return new byte[length];
+    if (Block == null || Used + length > Block.Length)
+    {
+      Block = GC.AllocateUninitializedArray<byte>(BlockSize);
+      Used = 0;
+    }
+    var memory = Block.AsMemory(Used, length);
+    Used += length;
+    return memory;
+  }
+}
+
+/// <summary>
+/// The records of a channel that a recovery keeps for its segment, in blocks that are never
+/// copied. A growing list copies every record, with its references, each time it doubles.
+/// </summary>
+internal sealed class SharedWalRecordList : IEnumerable<SharedWalRecord>
+{
+  const int FirstBlockSize = 16;
+
+  // 256 KB blocks, on the large object heap.
+  const int MaximumBlockSize = 4096;
+
+  readonly List<SharedWalRecord[]> Blocks = new();
+
+  SharedWalRecord[] Last;
+
+  int LastCount;
+
+  internal int Count { get; private set; }
+
+  internal void Add(in SharedWalRecord record)
+  {
+    if (Last == null || LastCount == Last.Length)
+    {
+      Last = new SharedWalRecord[Last == null ? FirstBlockSize : Math.Min(2 * Last.Length, MaximumBlockSize)];
+      Blocks.Add(Last);
+      LastCount = 0;
+    }
+    Last[LastCount++] = record;
+    ++Count;
+  }
+
+  public IEnumerator<SharedWalRecord> GetEnumerator()
+  {
+    foreach (var block in Blocks)
+    {
+      var count = block == Last ? LastCount : block.Length;
+      for (var i = 0; i < count; ++i)
+        yield return block[i];
+    }
+  }
+
+  System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
 }

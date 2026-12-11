@@ -27,6 +27,11 @@ public sealed class FileRandomAccessDevice : IRandomAccessDevice
 
   public int ReadBufferCount => 0;
 
+  // Set while the file holds changes of this device that are not synced to the disk. Closing syncs only then: a
+  // read-only device, or one whose appends were each synced, has nothing to sync, and a disk sync still flushes the
+  // device's cache.
+  bool HasUnsyncedChanges;
+
   public FileRandomAccessDevice(
       IFileStreamProvider fileStreamProvider,
       long segmentId,
@@ -56,8 +61,10 @@ public sealed class FileRandomAccessDevice : IRandomAccessDevice
   public long AppendBytesReturnPosition(ReadOnlySpan<byte> bytes)
   {
     var pos = FileStream.Position;
+    HasUnsyncedChanges = true;
     FileStream.Write(bytes);
     FileStream.Flush(true);
+    HasUnsyncedChanges = false;
     return pos;
   }
 
@@ -83,7 +90,11 @@ public sealed class FileRandomAccessDevice : IRandomAccessDevice
   {
     if (FileStream == null)
       return;
-    FileStream.Flush(true);
+    if (HasUnsyncedChanges)
+    {
+      FileStream.Flush(true);
+      HasUnsyncedChanges = false;
+    }
     FileStream.Dispose();
     FileStream = null;
     if (Writable)
@@ -100,7 +111,12 @@ public sealed class FileRandomAccessDevice : IRandomAccessDevice
 
   public void ClearContent()
   {
-    FileStream.SetLength(0);
+    // An empty file needs no change, and so no sync on close.
+    if (FileStream.Length != 0)
+    {
+      HasUnsyncedChanges = true;
+      FileStream.SetLength(0);
+    }
     FileStream.Seek(0, SeekOrigin.Begin);
   }
 

@@ -29,7 +29,8 @@ public sealed unsafe partial class CompressedFileStream
     // block loaded for reading, and reads copy its bytes out before the next load.
     var compressedBytes = GetReadBuffer(ref CompressedReadBuffer, header.CompressedLength);
     ReadMainFileExactly(compressedBytes.Span);
-    ValidateBlockPayload(compressedBytes.Span, header);
+    if (FileStream.Position > ValidatedMainLength)
+      ValidateBlockPayload(compressedBytes.Span, header);
     var decompressedBytes = GetReadBuffer(ref DecompressedReadBuffer, header.Length);
     DataCompression.DecompressInto(CompressionMethod, compressedBytes, decompressedBytes);
     CurrentBlock = new DecompressedBlock(

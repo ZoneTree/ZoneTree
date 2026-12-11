@@ -67,6 +67,12 @@ public sealed unsafe partial class CompressedFileStream : Stream, IDisposable
 
   volatile int CurrentBlockPosition;
 
+  // The end of the main file prefix whose blocks the recovery in the constructor validated.
+  // A read of a block in it skips the checksum, so a replay after opening hashes each block once.
+  // Only truncations change the bytes of the prefix, and they shorten it. Every later block is
+  // validated when it is read.
+  long ValidatedMainLength;
+
   byte[] CompressedReadBuffer;
 
   byte[] DecompressedReadBuffer;
@@ -133,6 +139,18 @@ public sealed unsafe partial class CompressedFileStream : Stream, IDisposable
   // Shared journals must also discard later physical chunks when a damaged
   // block ended this file's recoverable prefix.
   internal bool RecoveryTruncated { get; private set; }
+
+  /// <summary>
+  /// Whether the tail held a valid sync checkpoint when this stream opened, so a disk sync
+  /// of this file completed before.
+  /// </summary>
+  internal bool HasRecoveredCheckpoint { get; }
+
+  /// <summary>
+  /// Runs before each sync checkpoint is written, under this stream's locks. A shared journal
+  /// syncs the directory there, so a checkpoint also tells that the file's name is on disk.
+  /// </summary>
+  internal Action BeforeCheckpoint { get; set; }
 
   public override bool CanRead => FileStream.CanRead;
 
@@ -210,6 +228,7 @@ public sealed unsafe partial class CompressedFileStream : Stream, IDisposable
         WriteMetadata();
       }
       var hasCheckpoint = LoadSyncCheckpoint();
+      HasRecoveredCheckpoint = hasCheckpoint;
       RecoverMainFileAndTail();
       TailHasDurableData = TailBlock.Length > 0;
       InitializeRecoveredState(hasCheckpoint);
