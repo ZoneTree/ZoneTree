@@ -1,3 +1,4 @@
+using System.Buffers;
 using ZoneTree.Collections;
 using ZoneTree.Comparers;
 using ZoneTree.Core;
@@ -90,56 +91,60 @@ public sealed class MutableSegment<TKey, TValue> : IMutableSegment<TKey, TValue>
         Options.BPlusTreeLeafSize);
 
     MarkValueDeleted = options.MarkValueDeleted;
-    if (collectGarbage)
-    {
-      // If there isn't any disk segment and readonly segment,
-      // it is safe to hard delete the soft deleted values.
-      LoadLogEntriesWithGarbageCollection(keys, values);
-    }
-    else
-    {
-      LoadLogEntries(keys, values);
-    }
+    // If there isn't any disk segment and readonly segment,
+    // it is safe to hard delete the soft deleted values.
+    LoadLogEntries(keys, values, collectGarbage ? options.IsDeleted : null);
     // set op index after loading entries.
     BPlusTree.SetNextOpIndex(nextOpIndex);
   }
 
-  void LoadLogEntries(IReadOnlyList<TKey> keys, IReadOnlyList<TValue> values)
+  /// <summary>
+  /// Builds the tree from the log entries, which are in operation index order: each key gets the
+  /// value of its last entry. The entries are sorted by key, and the tree is built from the bottom up,
+  /// rather than searched and split for each entry.
+  /// </summary>
+  /// <remarks>
+  /// The Bloom filter gets each key the tree holds. Adding a key twice sets the same bits, so it is
+  /// the filter that adding the key of every entry, as writes do, would give.
+  /// </remarks>
+  /// <param name="keys">The keys in operation index order.</param>
+  /// <param name="values">The values in operation index order.</param>
+  /// <param name="isDeleted">Leaves out a key whose last entry deleted it. Null keeps every key.</param>
+  void LoadLogEntries(
+      IReadOnlyList<TKey> keys,
+      IReadOnlyList<TValue> values,
+      IsDeletedDelegate<TKey, TValue> isDeleted)
   {
-    var len = keys.Count;
-    for (var i = 0; i < len; ++i)
-    {
-      var key = keys[i];
-      var value = values[i];
-      // TODO: Search if we can create faster construction
-      // of mutable segment from log entries.
-      AddToBloomFilter(in key);
-      BPlusTree.Upsert(in key, in value, out var _);
-    }
+    if (keys.Count == 0)
+      return;
+    var count = LastWriteSorter<TKey, TValue>.Sort(
+        keys, values, Comparer, isDeleted, out var sortedKeys, out var sortedValues);
+    AddToBloomFilter(sortedKeys, count);
+    BPlusTree.BuildFromSorted(sortedKeys, sortedValues, count, false);
   }
 
-  void LoadLogEntriesWithGarbageCollection(
-      IReadOnlyList<TKey> keys,
-      IReadOnlyList<TValue> values)
+  /// <summary>
+  /// Adds the keys to the Bloom filter, on several threads when they are many.
+  /// The filter takes concurrent adds, and the hasher serves concurrent writes.
+  /// </summary>
+  void AddToBloomFilter(TKey[] keys, int count)
   {
-    var distinctKeys =
-        new BPlusTree<TKey, byte>(Options.Comparer, Collections.BPlusTreeLockMode.NoLock);
-
-    var isDeleted = Options.IsDeleted;
-    for (var i = keys.Count - 1; i >= 0; --i)
+    if (BloomFilter == null)
+      return;
+    const int MinimumKeysPerTask = 1 << 15;
+    var taskCount = Math.Clamp(count / MinimumKeysPerTask, 1, Environment.ProcessorCount);
+    if (taskCount == 1)
     {
-      var key = keys[i];
-      if (distinctKeys.ContainsKey(in key))
-        continue;
-      var value = values[i];
-      distinctKeys.Upsert(in key, 1, out _);
-      if (isDeleted(in key, in value))
-      {
-        continue;
-      }
-      AddToBloomFilter(in key);
-      BPlusTree.Upsert(in key, in value, out var _);
+      for (var i = 0; i < count; ++i)
+        AddToBloomFilter(in keys[i]);
+      return;
     }
+    Parallel.For(0, taskCount, task =>
+    {
+      var end = (int)((long)count * (task + 1) / taskCount);
+      for (var i = (int)((long)count * task / taskCount); i < end; ++i)
+        AddToBloomFilter(in keys[i]);
+    });
   }
 
   public bool ContainsKey(in TKey key, ref KeyHashProvider<TKey> keyHashProvider)
@@ -214,6 +219,102 @@ public sealed class MutableSegment<TKey, TValue> : IMutableSegment<TKey, TValue>
       var result = BPlusTree.Upsert(in key, valueGetter, out var value, out opIndex);
       WriteAheadLog.Append(in key, in value, opIndex);
       return result ? AddOrUpdateResult.ADDED : AddOrUpdateResult.UPDATED;
+    }
+    finally
+    {
+      Interlocked.Decrement(ref WritesInProgress);
+    }
+  }
+
+  /// <summary>
+  /// Upserts the keys, all of them unless the segment is frozen or full when the call begins.
+  /// </summary>
+  /// <remarks>
+  /// The segment takes the whole batch once it has room for one more key, so it can exceed its
+  /// maximum item count by the batch, as concurrent single writes can. The B+tree writes nearby keys
+  /// under one leaf lock, and the write ahead log appends the batch at once, so neither is paid per key.
+  /// The batch counts as one write in progress: freezing waits for its WAL records like for a single write's.
+  /// </remarks>
+  public int UpsertMany(ReadOnlySpan<TKey> keys, ReadOnlySpan<TValue> values, out AddOrUpdateResult status)
+  {
+    if (keys.Length != values.Length)
+      throw new ArgumentException("The keys and values differ in length.");
+    try
+    {
+      Interlocked.Increment(ref WritesInProgress);
+
+      if (IsFrozenFlag)
+      {
+        status = AddOrUpdateResult.RETRY_SEGMENT_IS_FROZEN;
+        return 0;
+      }
+
+      if (BPlusTree.Length >= MutableSegmentMaxItemCount)
+      {
+        status = AddOrUpdateResult.RETRY_SEGMENT_IS_FULL;
+        return 0;
+      }
+      var opIndexes = ArrayPool<long>.Shared.Rent(keys.Length);
+      try
+      {
+        for (var i = 0; i < keys.Length; ++i)
+          AddToBloomFilter(in keys[i]);
+        var written = 0;
+        BPlusTree.UpsertMany(keys, values, opIndexes, ref written);
+        WriteAheadLog.AppendBatch(keys, values, opIndexes.AsSpan(0, keys.Length));
+      }
+      finally
+      {
+        ArrayPool<long>.Shared.Return(opIndexes);
+      }
+      status = AddOrUpdateResult.ADDED;
+      return keys.Length;
+    }
+    finally
+    {
+      Interlocked.Decrement(ref WritesInProgress);
+    }
+  }
+
+  /// <summary>
+  /// Deletes the keys, all of them unless the segment is frozen or full when the call begins,
+  /// like <see cref="UpsertMany"/> writes them: nearby keys under one leaf lock, and one WAL append for the batch.
+  /// </summary>
+  public int DeleteMany(ReadOnlySpan<TKey> keys, out AddOrUpdateResult status)
+  {
+    try
+    {
+      Interlocked.Increment(ref WritesInProgress);
+
+      if (IsFrozenFlag)
+      {
+        status = AddOrUpdateResult.RETRY_SEGMENT_IS_FROZEN;
+        return 0;
+      }
+
+      if (BPlusTree.Length >= MutableSegmentMaxItemCount)
+      {
+        status = AddOrUpdateResult.RETRY_SEGMENT_IS_FULL;
+        return 0;
+      }
+      var opIndexes = ArrayPool<long>.Shared.Rent(keys.Length);
+      var values = ArrayPool<TValue>.Shared.Rent(keys.Length);
+      try
+      {
+        for (var i = 0; i < keys.Length; ++i)
+          AddToBloomFilter(in keys[i]);
+        var written = 0;
+        BPlusTree.DeleteMany(keys, values, opIndexes, ref written, MarkValueDeleted);
+        WriteAheadLog.AppendBatch(keys, values.AsSpan(0, keys.Length), opIndexes.AsSpan(0, keys.Length));
+      }
+      finally
+      {
+        ArrayPool<long>.Shared.Return(opIndexes);
+        ArrayPool<TValue>.Shared.Return(values,
+            System.Runtime.CompilerServices.RuntimeHelpers.IsReferenceOrContainsReferences<TValue>());
+      }
+      status = AddOrUpdateResult.ADDED;
+      return keys.Length;
     }
     finally
     {
@@ -323,6 +424,9 @@ public sealed class MutableSegment<TKey, TValue> : IMutableSegment<TKey, TValue>
   {
     throw new NotSupportedException("BPlusTree Indexed Reader is not supported.");
   }
+
+  public long SampleRecords(in TKey lower, in TKey upper, int maximumSamples, IList<TKey> keys, IList<long> records)
+      => BPlusTree.SampleRecords(in lower, in upper, maximumSamples, keys, records);
 
   public ISeekableIterator<TKey, TValue> GetSeekableIterator(bool contributeToTheBlockCache)
   {

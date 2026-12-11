@@ -1,4 +1,5 @@
 using ZoneTree.AbstractFileStream;
+using ZoneTree.Comparers;
 using ZoneTree.Logging;
 using ZoneTree.Options;
 using ZoneTree.Transactional;
@@ -27,13 +28,24 @@ public sealed class MvccZoneTreeModelTests
 
   const int StepCount = 3000;
 
+  /// <summary>
+  /// The order-preserving prefix of an int key without its low bits, so 2^shift keys share
+  /// a prefix: disk segments search prefixes, then compare the keys that tie.
+  /// </summary>
+  sealed class ShiftedIntPrefix(int shift) : IKeyPrefixProvider<int>
+  {
+    public KeyPrefix GetPrefix(in int key) => new(0, (ulong)(uint)(key ^ int.MinValue) >> shift);
+  }
+
   static ZoneTreeFactory<int, int> CreateFactory(
       IFileStreamProvider provider,
       DiskSegmentMode diskSegmentMode,
-      WriteAheadLogMode walMode)
+      WriteAheadLogMode walMode,
+      int prefixShift = -1)
   {
     return new ZoneTreeFactory<int, int>(provider)
         .SetDataDirectory("model")
+        .SetKeyPrefixProvider(prefixShift < 0 ? null : new ShiftedIntPrefix(prefixShift))
         .SetLogger(new ConsoleLogger(ZoneTreeLogLevel.Error))
         .Configure(options =>
         {
@@ -296,10 +308,29 @@ public sealed class MvccZoneTreeModelTests
       if (hasSeek)
         iterator.Seek(seek);
       var actual = new List<KeyValuePair<int, int>>();
-      while (actual.Count < limit && iterator.Next())
-        actual.Add(iterator.Current);
+      // A batch read reads what a Next loop does, and joins the same range to the read set.
+      var batched = random.Next(2) == 0;
+      if (batched)
+      {
+        var keys = new int[8];
+        var values = new int[8];
+        while (actual.Count < limit)
+        {
+          var count = (int)Math.Min(1 + random.Next(keys.Length), (long)limit - actual.Count);
+          var read = iterator.Read(keys.AsSpan(0, count), values.AsSpan(0, count));
+          for (var i = 0; i < read; ++i)
+            actual.Add(KeyValuePair.Create(keys[i], values[i]));
+          if (read < count)
+            break;
+        }
+      }
+      else
+      {
+        while (actual.Count < limit && iterator.Next())
+          actual.Add(iterator.Current);
+      }
       Assert.That(actual, Is.EqualTo(expectedList),
-          $"scan reverse={reverse} seek={(hasSeek ? seek : "first")} limit={limit}");
+          $"scan reverse={reverse} seek={(hasSeek ? seek : "first")} limit={limit} batched={batched}");
 
       // The scan observed every key between its start and its last key,
       // or up to the end when it ran out of keys.
@@ -411,13 +442,19 @@ public sealed class MvccZoneTreeModelTests
   [TestCase(DiskSegmentMode.MultiPartDiskSegment, 4)]
   [TestCase(DiskSegmentMode.MultiPartDiskSegment, 5)]
   [TestCase(DiskSegmentMode.MultiPartDiskSegment, 6)]
-  public void RandomHistoriesMatchTheModel(DiskSegmentMode diskSegmentMode, int seed)
+  // Key prefixes: distinct for every key, shared by four keys, and one for all keys.
+  [TestCase(DiskSegmentMode.SingleDiskSegment, 7, 0)]
+  [TestCase(DiskSegmentMode.MultiPartDiskSegment, 8, 0)]
+  [TestCase(DiskSegmentMode.SingleDiskSegment, 9, 2)]
+  [TestCase(DiskSegmentMode.MultiPartDiskSegment, 10, 2)]
+  [TestCase(DiskSegmentMode.MultiPartDiskSegment, 11, 63)]
+  public void RandomHistoriesMatchTheModel(DiskSegmentMode diskSegmentMode, int seed, int prefixShift = -1)
   {
     var provider = new InMemoryFileStreamProvider();
     var random = new Random(seed);
     var runner = new HistoryRunner(random)
     {
-      Tree = CreateFactory(provider, diskSegmentMode, WriteAheadLogMode.Private).OpenOrCreateTransactional()
+      Tree = CreateFactory(provider, diskSegmentMode, WriteAheadLogMode.Private, prefixShift).OpenOrCreateTransactional()
     };
     try
     {
@@ -428,7 +465,7 @@ public sealed class MvccZoneTreeModelTests
           // A clean reopen ends the open transactions and keeps every commit.
           runner.EndActiveTransactions();
           runner.Tree.Dispose();
-          runner.Tree = CreateFactory(provider, diskSegmentMode, WriteAheadLogMode.Private)
+          runner.Tree = CreateFactory(provider, diskSegmentMode, WriteAheadLogMode.Private, prefixShift)
               .OpenTransactional();
           Assert.That(ReadAll(runner.Tree), Is.EquivalentTo(runner.CommittedState()));
           continue;

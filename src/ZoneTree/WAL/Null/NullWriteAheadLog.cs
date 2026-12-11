@@ -12,6 +12,10 @@ public sealed class NullWriteAheadLog<TKey, TValue> : IWriteAheadLog<TKey, TValu
   {
   }
 
+  public void AppendBatch(ReadOnlySpan<TKey> keys, ReadOnlySpan<TValue> values, ReadOnlySpan<long> opIndexes)
+  {
+  }
+
   public Task SyncAsync()
   {
     // There are no records to sync.

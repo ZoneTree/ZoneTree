@@ -22,6 +22,10 @@ public sealed class PowerLossFileStreamProvider : IFileStreamProvider
 
   int diskSyncCount;
 
+  int directorySyncCount;
+
+  int durableChangeCount;
+
   int openStreamCount;
 
   int peakOpenStreamCount;
@@ -48,6 +52,17 @@ public sealed class PowerLossFileStreamProvider : IFileStreamProvider
   /// The number of disk syncs.
   /// </summary>
   public int DiskSyncCount => Volatile.Read(ref diskSyncCount);
+
+  /// <summary>
+  /// The number of directory syncs.
+  /// </summary>
+  public int DirectorySyncCount => Volatile.Read(ref directorySyncCount);
+
+  /// <summary>
+  /// The number of changes of the durable content: disk syncs, and the creations,
+  /// deletions, replacements and moves of files.
+  /// </summary>
+  public int DurableChangeCount => Volatile.Read(ref durableChangeCount);
 
   /// <summary>
   /// The destination files of the replacements.
@@ -168,6 +183,7 @@ public sealed class PowerLossFileStreamProvider : IFileStreamProvider
     {
       change();
     }
+    Interlocked.Increment(ref durableChangeCount);
     OnDurableChange?.Invoke();
   }
 
@@ -192,7 +208,8 @@ public sealed class PowerLossFileStreamProvider : IFileStreamProvider
     var stream = Live.CreateFileStream(path, mode, access, share, bufferSize, options);
     lock (SyncRoot)
     {
-      Durable.TryAdd(path, []);
+      if (Durable.TryAdd(path, []))
+        Interlocked.Increment(ref durableChangeCount);
     }
     return new PowerLossFileStream(this, path, stream);
   }
@@ -205,7 +222,11 @@ public sealed class PowerLossFileStreamProvider : IFileStreamProvider
 
   // This simulator already persists creation, replacement and deletion at
   // once. It does not simulate delayed filesystem namespace persistence.
-  public void SyncDirectory(string path) => BeforeDirectorySync?.Invoke(NormalizePath(path));
+  public void SyncDirectory(string path)
+  {
+    BeforeDirectorySync?.Invoke(NormalizePath(path));
+    Interlocked.Increment(ref directorySyncCount);
+  }
 
   public void DeleteFile(string path)
   {

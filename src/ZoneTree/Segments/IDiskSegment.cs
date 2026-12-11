@@ -115,6 +115,42 @@ public interface IDiskSegment<TKey, TValue> : IReadOnlySegment<TKey, TValue>, II
   void SetDefaultSparseArray(IReadOnlyList<SparseArrayEntry<TKey, TValue>> defaultSparseArray);
 
   /// <summary>
+  /// Reads the key and the value at a position, as <see cref="IIndexedReader{TKey, TValue}.GetKey(long)"/>
+  /// and <see cref="IIndexedReader{TKey, TValue}.GetValue(long)"/> do. Segments override it to read
+  /// the record once.
+  /// </summary>
+  /// <param name="index">The position.</param>
+  /// <param name="key">The key at the position.</param>
+  /// <param name="value">The value at the position.</param>
+  void GetEntry(long index, out TKey key, out TValue value)
+  {
+    key = GetKey(index);
+    value = GetValue(index);
+  }
+
+  /// <summary>
+  /// Finds the first position whose key is greater than or equal to the key, as
+  /// <see cref="IIndexedReader{TKey, TValue}.GetFirstGreaterOrEqualPosition(in TKey)"/> does,
+  /// and reads the record there. Segments override it to read the record once.
+  /// </summary>
+  /// <param name="key">The key.</param>
+  /// <param name="foundKey">The key at the position, or default at the end.</param>
+  /// <param name="foundValue">The value at the position, or default at the end.</param>
+  /// <returns>The position, or <see cref="Length"/> when every key is smaller.</returns>
+  long SeekEntry(in TKey key, out TKey foundKey, out TValue foundValue)
+  {
+    var position = GetFirstGreaterOrEqualPosition(in key);
+    if (position < Length)
+    {
+      GetEntry(position, out foundKey, out foundValue);
+      return position;
+    }
+    foundKey = default;
+    foundValue = default;
+    return position;
+  }
+
+  /// <summary>
   /// Returns a seekable iterator over the segment.
   /// </summary>
   ISeekableIterator<TKey, TValue> GetSeekableIterator(

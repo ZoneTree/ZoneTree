@@ -53,7 +53,7 @@ For normal service operation, keep the tree and maintainer alive and let the eve
 | `tree.CreateMaintainer()` | Standard merge policy, merge-thread tracking, periodic cache cleanup, and disposal coordination. Returns a caller-owned `IMaintainer`. |
 | `tree.Maintenance` | Segment state, counters, lifecycle events, and lower-level operations for custom policy. |
 
-The maintainer schedules normal merges when mutable segments move forward. Bottom-segment compaction remains an explicit operation. Read [LSM-tree architecture](../concepts/lsm-tree.mdx) for the distinction between mutable, read-only, disk, and bottom layers.
+The maintainer schedules normal merges when mutable segments move forward, and merges bottom segments size-tiered after merges end. Read [LSM-tree architecture](../concepts/lsm-tree.mdx) for the distinction between mutable, read-only, disk, and bottom layers.
 
 ## Tune merge triggers
 
@@ -104,7 +104,16 @@ For asynchronous code, use `await maintainer.WaitForBackgroundThreadsAsync()`.
 
 ## Compact bottom segments
 
-Run a bottom merge when your policy wants to compact persistent bottom-layer segments:
+After every successful normal merge and bottom merge, the maintainer checks the bottom layer and merges it size-tiered: from the newest bottom segment, each older one joins while it holds at most `BottomSegmentsSizeRatio` times the records joined so far, and the joined segments merge into one once `MinimumBottomSegmentsToMerge` joined. Each record is rewritten a logarithmic number of times, and lookups and iterators read few bottom segments.
+
+| Setting | Default | Effect |
+| --- | ---: | --- |
+| `MinimumBottomSegmentsToMerge` | `4` | Joined bottom segments that start a merge. A value below `2` turns the policy off. |
+| `BottomSegmentsSizeRatio` | `2` | How much larger an older segment may be than the newer ones joined before it. |
+
+`MergeAllBottomSegments()` merges every bottom segment into one and blocks until it ends, after the running merges. A merge that takes the oldest bottom segment drops deletion markers.
+
+To run a bottom merge from your own policy, turn the built-in one off and start it yourself:
 
 ```csharp
 maintainer.StartBottomSegmentsMerge();
@@ -175,6 +184,8 @@ Useful counters on `tree.Maintenance` include:
 | `InMemoryRecordCount` | Mutable and read-only records combined. |
 | `TotalRecordCount` | Physical records across memory and disk layers. |
 | `IsMerging` / `IsBottomSegmentsMerging` | Whether each merge kind is active. |
+| `CountDiskRecords(lower, upper, estimate)` | Physical records of a key range across the current disk segment and the bottom segments, from positions; with `estimate`, from the sparse arrays without disk reads. |
+| `GetDiskSplitKeys(lower, upper, parts)` | Keys that split a range's disk records into parts of about equal counts, for parallel scans. |
 
 Physical records can include multiple versions and deletion markers. Use `Count()` or `CountFullScan()` for live-record counts, with the cost and visibility requirements of your workload in mind.
 

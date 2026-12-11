@@ -124,7 +124,7 @@ With shared WALs, moving a memory segment forward freezes its logical journal ha
 
 Ordinary trees can still use the private modes `Private` and `AsyncPrivate`. Their unsynced records can persist independently across segments; operation indexes order surviving records but do not restore missing ones. The built-in transactional factories use shared WALs to avoid that limitation.
 
-Shared WAL syncs also persist new journal file names with a directory sync on platforms that require it. Merge publication persists the replacement disk files' directory entries before publishing metadata or reclaiming old segments and WAL chunks. Metadata snapshots persist their rename before clearing the preceding metadata WAL. Custom file providers must supply equivalent namespace durability through `SyncDirectory`.
+Shared WAL syncs also persist new journal file names with a directory sync on platforms that require it. The directory sync comes before a chunk's sync checkpoint, so a journal that reopens with checkpoints needs no directory sync, after a crash too. Merge publication persists the replacement disk files' directory entries before publishing metadata or reclaiming old segments and WAL chunks. Metadata snapshots persist their rename before clearing the preceding metadata WAL. Custom file providers must supply equivalent namespace durability through `SyncDirectory`.
 
 ## Shared journal chunks
 
@@ -212,7 +212,7 @@ The async writer's default `EmptyQueuePollInterval` is 100 ms. These intervals c
 
 Stop accepting application work, finish active operations and scans, then dispose the maintainer and tree. Declaring the maintainer after the tree, as above, gives the right reverse disposal order.
 
-A normal close does not require merging logged records first. Maintainer waits coordinate tracked merge work; tree disposal finishes its WAL work. See [maintenance](../usage/maintenance.mdx) for lifecycle details.
+A normal close does not require merging logged records first. Maintainer waits coordinate tracked merge work; tree disposal finishes its WAL work. Disposal also saves the metadata when writes or segment changes happened since its last save, so the next open writes nothing. Opening a cleanly closed tree, and closing a tree without writes, need no disk writes or syncs, except that the first open after a shared journal chunk filled up syncs that chunk once. After a crash, the next open saves the metadata instead. See [maintenance](../usage/maintenance.mdx) for lifecycle details.
 
 Async logging may serialize a key or value after the write call returns. Treat stored objects and backing buffers as read-only, as described in [value mutability](../concepts/value-mutability.mdx).
 

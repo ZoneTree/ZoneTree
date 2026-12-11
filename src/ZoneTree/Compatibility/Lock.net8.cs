@@ -5,6 +5,13 @@ namespace System.Threading;
 
 internal sealed class Lock
 {
+  // The lock statement takes this monitor too, through EnterScope.
+  public void Enter() => Monitor.Enter(this);
+
+  public void Exit() => Monitor.Exit(this);
+
+  public bool IsHeldByCurrentThread => Monitor.IsEntered(this);
+
   public Scope EnterScope()
   {
     Monitor.Enter(this);

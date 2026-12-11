@@ -230,16 +230,128 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
       return MergeResult.CANCELLED_BY_USER;
     }
 
+    var len = mergingSegments.Count;
+
+    using IDiskSegmentCreator<TKey, TValue> diskSegmentCreator =
+        Options.DiskSegmentOptions.Mode == DiskSegmentMode.MultiPartDiskSegment ?
+        new MultiPartDiskSegmentCreator<TKey, TValue>(Options, IncrementalIdProvider) :
+        new DiskSegmentCreator<TKey, TValue>(Options, IncrementalIdProvider);
+
+    var mergeFilter = Options.MergeFilterFactory?.Invoke(new MergeFilterContext
+    {
+      IncludesOldestRecords = !hasBottomSegments,
+      NewestMergedSegmentId = roSegments.Max(x => x.SegmentId),
+    });
+
+    var dropCount = 0;
+    var skipCount = 0;
+    if (!MergeSegments(
+        mergingSegments, oldDiskSegment, hasBottomSegments, mergeFilter, diskSegmentCreator,
+        static tree => tree.IsCancelMergeRequested, null, ref dropCount, ref skipCount))
+    {
+      // Do not remove null assignments because of GC issue!
+      readOnlySegmentsArray = null;
+      mergingSegments = null;
+      roSegments = null;
+      oldDiskSegment = null;
+      return MergeResult.CANCELLED_BY_USER;
+    }
+
+    // A disk checkpoint must not publish writes beyond the durable shared
+    // journal prefix. Memory-segment rotation needs no such barrier.
+    if (Options.WriteAheadLogProvider.GetWal<TKey, TValue>(MutableSegment.SegmentId, SegmentWalCategory)
+        is ZoneTree.WAL.ISharedWriteAheadLogCoordinator sharedWal)
+      sharedWal.SyncBeforeMerge();
+    var newDiskSegment = diskSegmentCreator.CreateReadOnlyDiskSegment();
+    try
+    {
+      // File syncs protect the output bytes; persist their names before metadata
+      // can reference them and before old segments or WAL chunks are removed.
+      Options.RandomAccessDeviceManager.SyncDirectory();
+    }
+    catch
+    {
+      // Copied multipart parts still belong to the old checkpoint.
+      newDiskSegment.Drop(diskSegmentCreator.AppendedPartSegmentIds);
+      throw;
+    }
+    newDiskSegment.DropFailureReporter = ReportDropFailure;
+    OnDiskSegmentCreated?.Invoke(this, newDiskSegment, false);
+    lock (ShortMergerLock)
+    {
+      PublishMergedDiskSegment(newDiskSegment, oldDiskSegment, diskSegmentCreator.AppendedPartSegmentIds);
+
+      // Recovery takes the highest op index from the meta WAL and the segment WALs it
+      // finds, so it is recorded before the merged segments' WALs go.
+      MetaWal.EnqueueMaximumOpIndex(roSegments.Max(x => x.MaximumOpIndex));
+      len = readOnlySegmentsArray.Length;
+      while (len > 0)
+      {
+        ReadOnlySegmentQueue.TryDequeue(out var segment);
+        MetaWal.DequeueReadOnlySegment(segment.SegmentId);
+        try
+        {
+          segment.Drop();
+        }
+        catch (Exception e)
+        {
+          Logger.LogError("Dropping a merged read-only segment failed. Its files can stay on disk.", e);
+          OnCannotDropReadOnlySegment?.Invoke(segment, e);
+        }
+        --len;
+      }
+    }
+
+    TotalSkipCount += skipCount;
+    TotalDropCount += dropCount;
+    if (Logger.IsEnabled(ZoneTreeLogLevel.Trace))
+      Logger.LogTrace(GetMergeSummary(
+          dropCount, skipCount, stopwatch.ElapsedMilliseconds, TotalDropCount, TotalSkipCount));
+
+    // Do not remove null assignments below and anywhere in this function!
+    // GC does not collect local variables,
+    // when this method is called by another thread.
+
+    readOnlySegmentsArray = null;
+    mergingSegments = null;
+    roSegments = null;
+    oldDiskSegment = null;
+    OnDiskSegmentActivated?.Invoke(this, newDiskSegment, false);
+    newDiskSegment = null;
+    return MergeResult.SUCCESS;
+  }
+
+  /// <summary>
+  /// Merges the segments into the creator, with part reuse: the newest segment first, and the disk
+  /// segment, if not empty, last. Returns false if a cancellation stopped the merge, which drops the
+  /// creator's unfinished segment.
+  /// </summary>
+  /// <param name="mergingSegments">The iterators of the segments, newest first, ending with the disk segment's.</param>
+  /// <param name="oldDiskSegment">The disk segment, or a null disk segment.</param>
+  /// <param name="hasBottomSegments">True if older records remain in the bottom segments.</param>
+  /// <param name="mergeFilter">The merge filter, or null.</param>
+  /// <param name="diskSegmentCreator">The creator of the new disk segment.</param>
+  /// <param name="isCancelRequested">Tells whether the merge stops.</param>
+  /// <param name="ingestRun">The records of an ingest, which are the first segment; or null.</param>
+  /// <param name="dropCount">Counts the parts of the disk segment that were rewritten.</param>
+  /// <param name="skipCount">Counts the parts of the disk segment that were reused.</param>
+  bool MergeSegments(
+      List<ISeekableIterator<TKey, TValue>> mergingSegments,
+      IDiskSegment<TKey, TValue> oldDiskSegment,
+      bool hasBottomSegments,
+      IMergeFilter<TKey, TValue> mergeFilter,
+      IDiskSegmentCreator<TKey, TValue> diskSegmentCreator,
+      Func<ZoneTree<TKey, TValue>, bool> isCancelRequested,
+      IngestRun<TKey, TValue> ingestRun,
+      ref int dropCount,
+      ref int skipCount)
+  {
     var enableMultiPartDiskSegment =
         Options.DiskSegmentOptions.Mode == DiskSegmentMode.MultiPartDiskSegment;
 
+    var hasDiskSegment = oldDiskSegment is not NullDiskSegment<TKey, TValue>;
     var len = mergingSegments.Count;
     var diskSegmentIndex = hasDiskSegment ? len - 1 : -1;
-
-    using IDiskSegmentCreator<TKey, TValue> diskSegmentCreator =
-        enableMultiPartDiskSegment ?
-        new MultiPartDiskSegmentCreator<TKey, TValue>(Options, IncrementalIdProvider) :
-        new DiskSegmentCreator<TKey, TValue>(Options, IncrementalIdProvider);
 
     // The heap holds keys only. Each segment's iterator stays on the record its heap entry holds, so the value is
     // read from the iterator once the record is the newest of its key. A record that a newer segment replaces is
@@ -281,17 +393,10 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
         Array.Empty<TValue>();
     var diskSegmentMinimumRecordCount = Options.DiskSegmentOptions.MinimumRecordCount;
     var isRangeDeleted = Options.IsRangeDeleted;
-    var mergeFilter = Options.MergeFilterFactory?.Invoke(new MergeFilterContext
-    {
-      IncludesOldestRecords = !hasBottomSegments,
-      NewestMergedSegmentId = roSegments.Max(x => x.SegmentId),
-    });
 
-    var dropCount = 0;
-    var skipCount = 0;
     while (heap.Count > 0)
     {
-      if (IsCancelMergeRequested)
+      if (isCancelRequested(this))
       {
         try
         {
@@ -303,15 +408,19 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
           OnCannotDropDiskSegmentCreator?.Invoke(diskSegmentCreator, e);
         }
         // Do not remove null assignments because of GC issue!
-        readOnlySegmentsArray = null;
         mergingSegments = null;
-        roSegments = null;
         oldDiskSegment = null;
         heap = null;
-        return MergeResult.CANCELLED_BY_USER;
+        return false;
       }
 
       var minEntry = heap.Min;
+      // The newest records of an ingest that only it has left go in as parts written on several threads.
+      if (ingestRun != null &&
+          heap.Count == 1 &&
+          minEntry.SegmentIndex == 0 &&
+          TryAppendIngestRunAsParts(ingestRun, diskSegmentCreator))
+        break;
       minSegmentIndex = minEntry.SegmentIndex;
       var minSegment = mergingSegments[minSegmentIndex];
 
@@ -428,90 +537,40 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
       diskSegmentCreator.Append(minEntry.Key, value, iteratorPosition);
       skipElement();
     }
+    return true;
+  }
 
-    // A disk checkpoint must not publish writes beyond the durable shared
-    // journal prefix. Memory-segment rotation needs no such barrier.
-    if (Options.WriteAheadLogProvider.GetWal<TKey, TValue>(MutableSegment.SegmentId, SegmentWalCategory)
-        is ZoneTree.WAL.ISharedWriteAheadLogCoordinator sharedWal)
-      sharedWal.SyncBeforeMerge();
-    var newDiskSegment = diskSegmentCreator.CreateReadOnlyDiskSegment();
+  /// <summary>
+  /// Makes a merged segment the disk segment, or the newest bottom segment when it outgrew the disk
+  /// segment, records it in the meta WAL, and drops the previous disk segment except the parts the
+  /// merged one reuses. Called under the short merger lock, by the holder of the long merger lock.
+  /// </summary>
+  void PublishMergedDiskSegment(
+      IDiskSegment<TKey, TValue> newDiskSegment,
+      IDiskSegment<TKey, TValue> oldDiskSegment,
+      HashSet<long> reusedPartIds)
+  {
+    if (newDiskSegment.Length > Options.DiskSegmentMaxItemCount)
+    {
+      // The record also empties the disk segment, whose parts the new segment reuses.
+      BottomSegmentQueue.Enqueue(newDiskSegment);
+      MetaWal.EnqueueBottomSegment(newDiskSegment.SegmentId);
+      DiskSegment = new NullDiskSegment<TKey, TValue>();
+    }
+    else
+    {
+      DiskSegment = newDiskSegment;
+      MetaWal.NewDiskSegment(newDiskSegment.SegmentId);
+    }
     try
     {
-      // File syncs protect the output bytes; persist their names before metadata
-      // can reference them and before old segments or WAL chunks are removed.
-      Options.RandomAccessDeviceManager.SyncDirectory();
+      oldDiskSegment.Drop(reusedPartIds);
     }
-    catch
+    catch (Exception e)
     {
-      // Copied multipart parts still belong to the old checkpoint.
-      newDiskSegment.Drop(diskSegmentCreator.AppendedPartSegmentIds);
-      throw;
+      Logger.LogError("Dropping the previous disk segment after a merge failed. Its files can stay on disk.", e);
+      OnCannotDropDiskSegment?.Invoke(oldDiskSegment, e);
     }
-    newDiskSegment.DropFailureReporter = ReportDropFailure;
-    OnDiskSegmentCreated?.Invoke(this, newDiskSegment, false);
-    lock (ShortMergerLock)
-    {
-      if (newDiskSegment.Length > Options.DiskSegmentMaxItemCount)
-      {
-        BottomSegmentQueue.Enqueue(newDiskSegment);
-        MetaWal.EnqueueBottomSegment(newDiskSegment.SegmentId);
-        MetaWal.NewDiskSegment(0);
-        DiskSegment = new NullDiskSegment<TKey, TValue>();
-      }
-      else
-      {
-        DiskSegment = newDiskSegment;
-        MetaWal.NewDiskSegment(newDiskSegment.SegmentId);
-      }
-      try
-      {
-        oldDiskSegment.Drop(diskSegmentCreator.AppendedPartSegmentIds);
-      }
-      catch (Exception e)
-      {
-        Logger.LogError("Dropping the previous disk segment after a merge failed. Its files can stay on disk.", e);
-        OnCannotDropDiskSegment?.Invoke(oldDiskSegment, e);
-      }
-
-      // Recovery takes the highest op index from the meta WAL and the segment WALs it
-      // finds, so it is recorded before the merged segments' WALs go.
-      MetaWal.EnqueueMaximumOpIndex(roSegments.Max(x => x.MaximumOpIndex));
-      len = readOnlySegmentsArray.Length;
-      while (len > 0)
-      {
-        ReadOnlySegmentQueue.TryDequeue(out var segment);
-        MetaWal.DequeueReadOnlySegment(segment.SegmentId);
-        try
-        {
-          segment.Drop();
-        }
-        catch (Exception e)
-        {
-          Logger.LogError("Dropping a merged read-only segment failed. Its files can stay on disk.", e);
-          OnCannotDropReadOnlySegment?.Invoke(segment, e);
-        }
-        --len;
-      }
-    }
-
-    TotalSkipCount += skipCount;
-    TotalDropCount += dropCount;
-    if (Logger.IsEnabled(ZoneTreeLogLevel.Trace))
-      Logger.LogTrace(GetMergeSummary(
-          dropCount, skipCount, stopwatch.ElapsedMilliseconds, TotalDropCount, TotalSkipCount));
-
-    // Do not remove null assignments below and anywhere in this function!
-    // GC does not collect local variables,
-    // when this method is called by another thread.
-
-    readOnlySegmentsArray = null;
-    mergingSegments = null;
-    roSegments = null;
-    oldDiskSegment = null;
-    heap = null;
-    OnDiskSegmentActivated?.Invoke(this, newDiskSegment, false);
-    newDiskSegment = null;
-    return MergeResult.SUCCESS;
   }
 
   int TotalSkipCount;

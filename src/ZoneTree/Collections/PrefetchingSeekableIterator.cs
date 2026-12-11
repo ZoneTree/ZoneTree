@@ -20,6 +20,28 @@ public sealed class PrefetchingSeekableIterator<TKey, TValue> : ISeekableIterato
 
   readonly int PrefetchSize;
 
+  /// <summary>
+  /// True if the reads grow with a scan, up to <see cref="PrefetchSize"/> records.
+  /// </summary>
+  readonly bool IsAdaptive;
+
+  /// <summary>
+  /// The number of reads that continued the previous one since the last seek.
+  /// </summary>
+  int sequentialReads;
+
+  /// <summary>
+  /// The reads after a seek that fetch a single record. Batches materialize their records
+  /// in a cache shared by the readers of a block, which pays for scans, but a short range
+  /// at a random position reads one record directly with fewer cache misses.
+  /// </summary>
+  const int AdaptiveSingleReads = 2;
+
+  /// <summary>
+  /// The first batch of an adaptive iterator. Every later batch doubles.
+  /// </summary>
+  const int AdaptiveFirstBatch = 16;
+
   readonly BlockPin blockPin = new();
 
   readonly TKey[] keys;
@@ -56,6 +78,39 @@ public sealed class PrefetchingSeekableIterator<TKey, TValue> : ISeekableIterato
 
   public bool HasCurrent => position >= 0 && position < Length;
 
+  /// <summary>
+  /// Reads the current record with one check of the position and the buffer,
+  /// where <see cref="CurrentKey"/> and <see cref="CurrentValue"/> check twice.
+  /// </summary>
+  public void ReadCurrent(out TKey key, out TValue value)
+  {
+    EnsureHasCurrent();
+    EnsureBufferContainsPosition();
+    var index = (int)(position - bufferStart);
+    key = keys[index];
+    value = values[index];
+  }
+
+  /// <summary>
+  /// Reads the current record into the buffer if it is not there, and returns the buffer:
+  /// the index of the current record in it, and the number of buffered records from the
+  /// current one on in the direction of the iteration. Forward, they are the records at
+  /// the index and after it; in reverse, the records at the index and before it.
+  /// </summary>
+  /// <remarks>
+  /// The buffer holds until the iterator reads past it. A caller that reads records from
+  /// it moves past them with <see cref="Skip(long)"/>.
+  /// </remarks>
+  public int PeekBuffer(bool isReverse, out TKey[] bufferKeys, out TValue[] bufferValues, out int index)
+  {
+    EnsureHasCurrent();
+    EnsureBufferContainsPosition();
+    bufferKeys = keys;
+    bufferValues = values;
+    index = (int)(position - bufferStart);
+    return isReverse ? index + 1 : bufferLength - index;
+  }
+
   public bool IsBeginningOfAPart => IndexedReader.IsBeginningOfAPart(position);
 
   public bool IsEndOfAPart => IndexedReader.IsEndOfAPart(position);
@@ -70,11 +125,28 @@ public sealed class PrefetchingSeekableIterator<TKey, TValue> : ISeekableIterato
       ReadEntriesDelegate<TKey, TValue> readEntries,
       int prefetchSize,
       bool contributeToTheBlockCache = false)
+      : this(indexedReader, readEntries, prefetchSize, contributeToTheBlockCache, false)
+  {
+  }
+
+  /// <summary>
+  /// Creates an iterator that, when <paramref name="isAdaptive"/> is true, reads single records
+  /// after a seek and then batches that double, up to <paramref name="prefetchSize"/>, while
+  /// each read continues the previous one: a seek and a short range stay cheap, and a long
+  /// scan reads in batches.
+  /// </summary>
+  public PrefetchingSeekableIterator(
+      IIndexedReader<TKey, TValue> indexedReader,
+      ReadEntriesDelegate<TKey, TValue> readEntries,
+      int prefetchSize,
+      bool contributeToTheBlockCache,
+      bool isAdaptive)
   {
     IndexedReader = indexedReader;
     ReadEntries = readEntries;
     Length = indexedReader.Length;
     PrefetchSize = prefetchSize;
+    IsAdaptive = isAdaptive;
     keys = new TKey[prefetchSize];
     values = new TValue[prefetchSize];
     blockPin.ContributeToTheBlockCache = contributeToTheBlockCache;
@@ -145,10 +217,23 @@ public sealed class PrefetchingSeekableIterator<TKey, TValue> : ISeekableIterato
     if (position >= bufferStart && position < bufferStart + bufferLength)
       return;
 
+    var size = PrefetchSize;
+    if (IsAdaptive)
+    {
+      var continues = bufferLength > 0 && (fillBackwards
+          ? position == bufferStart - 1
+          : position == bufferStart + bufferLength);
+      // The count stops growing once batches reach any useful size.
+      sequentialReads = continues ? Math.Min(sequentialReads + 1, AdaptiveSingleReads + 24) : 0;
+      if (sequentialReads < AdaptiveSingleReads)
+        size = 1;
+      else
+        size = (int)Math.Min(size, (long)AdaptiveFirstBatch << (sequentialReads - AdaptiveSingleReads));
+    }
     var start = fillBackwards
-        ? Math.Max(0, position - PrefetchSize + 1)
+        ? Math.Max(0, position - size + 1)
         : position;
-    var count = (int)Math.Min(PrefetchSize, Length - start);
+    var count = (int)Math.Min(size, Length - start);
     bufferLength = ReadEntries(
         start,
         count,

@@ -60,7 +60,15 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
   {
     // Segments are read in the order TryGet reads them, newest first and without
     // the tree locks. A segment that moves forward or merges during the visit can
-    // be read twice, but no record is missed.
+    // be read twice, but no record is missed. The ingest segments of large transactions
+    // come first: they hold only versions of their transactions, which are newer than
+    // any copy of those versions in the other segments.
+    var ingestSegments = IngestSegments;
+    foreach (var segment in ingestSegments)
+    {
+      if (segment.Visit(in key, ref visitor) == SegmentVisitAction.Stop)
+        return;
+    }
     if (MutableSegment.Visit(in key, ref visitor) == SegmentVisitAction.Stop)
       return;
     foreach (var segment in ReadOnlySegmentQueue.Items)
@@ -117,13 +125,14 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
     var length = segment.Length;
     if (length == 0)
       return SegmentVisitAction.NextSegment;
-    for (var position = segment.GetFirstGreaterOrEqualPosition(in key);
-        position < length;
-        ++position)
+    var position = segment.SeekEntry(in key, out var recordKey, out var recordValue);
+    while (position < length)
     {
-      var action = visitor.Visit(segment.GetKey(position), segment.GetValue(position));
+      var action = visitor.Visit(in recordKey, in recordValue);
       if (action != SegmentVisitAction.NextRecord)
         return action;
+      if (++position < length)
+        segment.GetEntry(position, out recordKey, out recordValue);
     }
     return SegmentVisitAction.NextSegment;
   }
@@ -206,6 +215,39 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
     }
   }
 
+  /// <summary>
+  /// The most pairs <see cref="UpsertMany"/> hands a memory segment at once. It bounds the memory
+  /// of a batch's WAL records and how far a batch can exceed the segment's maximum item count.
+  /// </summary>
+  const int MaximumSegmentBatch = 1024;
+
+  public void UpsertMany(ReadOnlySpan<TKey> keys, ReadOnlySpan<TValue> values)
+  {
+    if (keys.Length != values.Length)
+      throw new ArgumentException("The keys and values differ in length.");
+    if (IsReadOnly)
+      throw new ZoneTreeIsReadOnlyException();
+    while (keys.Length > 0)
+    {
+      var count = Math.Min(keys.Length, MaximumSegmentBatch);
+      var mutableSegment = MutableSegment;
+      var written = mutableSegment.UpsertMany(keys[..count], values[..count], out var status);
+      keys = keys[written..];
+      values = values[written..];
+      if (written == count)
+        continue;
+      switch (status)
+      {
+        case AddOrUpdateResult.RETRY_SEGMENT_IS_FROZEN:
+          Thread.Yield();
+          continue;
+        case AddOrUpdateResult.RETRY_SEGMENT_IS_FULL:
+          MoveMutableSegmentForward(mutableSegment);
+          continue;
+      }
+    }
+  }
+
   public long Upsert(in TKey key, GetValueDelegate<TKey, TValue> valueGetter)
   {
     if (IsReadOnly)
@@ -239,6 +281,30 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
     }
     opIndex = ForceDelete(in key);
     return true;
+  }
+
+  public void ForceDeleteMany(ReadOnlySpan<TKey> keys)
+  {
+    if (IsReadOnly)
+      throw new ZoneTreeIsReadOnlyException();
+    while (keys.Length > 0)
+    {
+      var count = Math.Min(keys.Length, MaximumSegmentBatch);
+      var mutableSegment = MutableSegment;
+      var written = mutableSegment.DeleteMany(keys[..count], out var status);
+      keys = keys[written..];
+      if (written == count)
+        continue;
+      switch (status)
+      {
+        case AddOrUpdateResult.RETRY_SEGMENT_IS_FROZEN:
+          Thread.Yield();
+          continue;
+        case AddOrUpdateResult.RETRY_SEGMENT_IS_FULL:
+          MoveMutableSegmentForward(mutableSegment);
+          continue;
+      }
+    }
   }
 
   public long ForceDelete(in TKey key)

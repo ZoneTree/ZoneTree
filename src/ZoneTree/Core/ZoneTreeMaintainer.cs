@@ -30,6 +30,8 @@ public sealed class ZoneTreeMaintainer<TKey, TValue> : IMaintainer, IDisposable
 
   volatile bool isPeriodicTimerRunning;
 
+  volatile bool IsDisposing;
+
   /// <summary>
   /// The associated ZoneTree instance.
   /// </summary>
@@ -45,6 +47,12 @@ public sealed class ZoneTreeMaintainer<TKey, TValue> : IMaintainer, IDisposable
 
   /// <inheritdoc/>
   public int MaximumReadOnlySegmentCount { get; set; } = 64;
+
+  /// <inheritdoc/>
+  public int MinimumBottomSegmentsToMerge { get; set; } = 4;
+
+  /// <inheritdoc/>
+  public double BottomSegmentsSizeRatio { get; set; } = 2;
 
   /// <inheritdoc/>
   public bool EnableInactiveCacheCleanup
@@ -86,7 +94,7 @@ public sealed class ZoneTreeMaintainer<TKey, TValue> : IMaintainer, IDisposable
   void AttachEvents()
   {
     Maintenance.OnMutableSegmentMovedForward += OnMutableSegmentMovedForward;
-    Maintenance.OnDiskSegmentCreated += OnDiskSegmentCreated;
+    Maintenance.OnDiskSegmentActivated += OnDiskSegmentActivated;
     Maintenance.OnMergeOperationEnded += OnMergeOperationEnded;
     Maintenance.OnZoneTreeIsDisposing += OnZoneTreeIsDisposing;
     Maintenance.OnBottomSegmentsMergeOperationEnded += OnBottomSegmentsMergeOperationEnded;
@@ -96,6 +104,7 @@ public sealed class ZoneTreeMaintainer<TKey, TValue> : IMaintainer, IDisposable
   void OnZoneTreeIsDisposing(IZoneTreeMaintenance<TKey, TValue> zoneTree)
   {
     Trace("ZoneTree is disposing. ZoneTreeMaintainer disposal started.");
+    IsDisposing = true;
     PeriodicTimerCancellationTokenSource.Cancel();
     WaitForBackgroundThreads();
     Dispose();
@@ -107,6 +116,10 @@ public sealed class ZoneTreeMaintainer<TKey, TValue> : IMaintainer, IDisposable
       MergeResult mergeResult)
   {
     Trace(mergeResult.ToString());
+    // The next merge is tracked before this thread leaves the tracked threads,
+    // so waiting for the background threads waits for it too.
+    if (mergeResult == MergeResult.SUCCESS)
+      StartBottomSegmentsMergeByPolicy();
     MergerThreads.Remove(Environment.CurrentManagedThreadId, out _);
   }
 
@@ -132,6 +145,7 @@ public sealed class ZoneTreeMaintainer<TKey, TValue> : IMaintainer, IDisposable
         Trace("CANCELLED_BY_USER");
         break;
       case MergeResult.SUCCESS:
+        // The activation of the merged segment applied the bottom segments policy.
         Trace("MERGE SUCCESS");
         if (RestartMerge)
         {
@@ -147,11 +161,19 @@ public sealed class ZoneTreeMaintainer<TKey, TValue> : IMaintainer, IDisposable
     MergerThreads.Remove(Environment.CurrentManagedThreadId, out _);
   }
 
-  void OnDiskSegmentCreated(
+  /// <summary>
+  /// A merge of the read-only segments or an ingest replaced the disk segment, and a merged segment
+  /// that outgrew it joined the bottom segments: the policy can merge them now. An ingest ends no
+  /// merge operation, so the activation is what the two share.
+  /// </summary>
+  void OnDiskSegmentActivated(
       IZoneTreeMaintenance<TKey, TValue> zoneTree,
       IDiskSegment<TKey, TValue> newDiskSegment,
       bool isBottomSegment)
   {
+    // The end of a bottom segments merge applies the policy again.
+    if (!isBottomSegment)
+      StartBottomSegmentsMergeByPolicy();
   }
 
   void OnMutableSegmentMovedForward(IZoneTreeMaintenance<TKey, TValue> zoneTree)
@@ -192,6 +214,75 @@ public sealed class ZoneTreeMaintainer<TKey, TValue> : IMaintainer, IDisposable
           mergerThread.ManagedThreadId,
           mergerThread,
           (key, value) => mergerThread);
+    }
+  }
+
+  /// <summary>
+  /// Starts merging the bottom segments that the size-tiered policy selects, unless a bottom
+  /// segments merge runs: its end checks again.
+  /// </summary>
+  void StartBottomSegmentsMergeByPolicy()
+  {
+    if (IsDisposing || Maintenance.IsBottomSegmentsMerging)
+      return;
+    var bottomSegments = Maintenance.BottomSegments;
+    var lengths = new long[bottomSegments.Count];
+    for (var i = 0; i < lengths.Length; ++i)
+      lengths[i] = bottomSegments[i].Length;
+    var count = SelectBottomSegmentsToMerge(
+        lengths,
+        MinimumBottomSegmentsToMerge,
+        BottomSegmentsSizeRatio);
+    if (count == 0)
+      return;
+    Trace($"Merging the newest {count} bottom segments.");
+    StartBottomSegmentsMerge(0, count - 1);
+  }
+
+  /// <summary>
+  /// The number of bottom segments, from the newest, that the size-tiered policy merges, or
+  /// 0 for none: from the newest, each older segment joins while it holds at most
+  /// <paramref name="sizeRatio"/> times the records joined so far, and the joined segments
+  /// merge once at least <paramref name="minimumCount"/> joined.
+  /// </summary>
+  /// <param name="lengths">The record counts of the bottom segments, newest first.</param>
+  /// <param name="minimumCount">The number of joined segments that starts a merge.</param>
+  /// <param name="sizeRatio">The size ratio.</param>
+  internal static int SelectBottomSegmentsToMerge(
+      ReadOnlySpan<long> lengths,
+      int minimumCount,
+      double sizeRatio)
+  {
+    var count = lengths.Length;
+    if (minimumCount < 2 || count < minimumCount)
+      return 0;
+    var joined = lengths[0];
+    var selected = 1;
+    while (selected < count && lengths[selected] <= sizeRatio * joined)
+    {
+      joined += lengths[selected];
+      ++selected;
+    }
+    return selected >= minimumCount ? selected : 0;
+  }
+
+  /// <inheritdoc/>
+  public void MergeAllBottomSegments()
+  {
+    // A merge that another merge's end started can run when this one starts, and it is
+    // not replaced. The merge succeeded once the oldest bottom segment is a new one.
+    for (var attempt = 0; attempt < 3; ++attempt)
+    {
+      WaitForBackgroundThreads();
+      var bottomSegments = Maintenance.BottomSegments;
+      if (bottomSegments.Count < 2)
+        return;
+      var oldestSegmentId = bottomSegments[^1].SegmentId;
+      StartBottomSegmentsMerge(0, int.MaxValue);
+      WaitForBackgroundThreads();
+      bottomSegments = Maintenance.BottomSegments;
+      if (bottomSegments.Count == 0 || bottomSegments[^1].SegmentId != oldestSegmentId)
+        return;
     }
   }
 
@@ -303,11 +394,12 @@ public sealed class ZoneTreeMaintainer<TKey, TValue> : IMaintainer, IDisposable
   /// </summary>
   public void Dispose()
   {
+    IsDisposing = true;
     WaitForBackgroundThreads();
     PeriodicTimerCancellationTokenSource.Cancel();
     PeriodicTimerCancellationTokenSource.Dispose();
     Maintenance.OnMutableSegmentMovedForward -= OnMutableSegmentMovedForward;
-    Maintenance.OnDiskSegmentCreated -= OnDiskSegmentCreated;
+    Maintenance.OnDiskSegmentActivated -= OnDiskSegmentActivated;
     Maintenance.OnMergeOperationEnded -= OnMergeOperationEnded;
     Maintenance.OnZoneTreeIsDisposing -= OnZoneTreeIsDisposing;
     Maintenance.OnBottomSegmentsMergeOperationEnded -= OnBottomSegmentsMergeOperationEnded;

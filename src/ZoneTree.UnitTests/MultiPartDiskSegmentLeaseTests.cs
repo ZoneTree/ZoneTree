@@ -79,6 +79,121 @@ public sealed class MultiPartDiskSegmentLeaseTests
     }
   }
 
+  /// <summary>
+  /// A merge that replaces a segment reuses some of its parts, and a later merge that rewrites such a
+  /// part drops it with the segment that reused it. The iterators of the replaced segment still read
+  /// the part, so it stays until they detach.
+  /// </summary>
+  [Test]
+  public void APartANewerSegmentDropsStaysForTheIteratorsOfTheSegmentItReplaced()
+  {
+    var options = CreateOptions();
+    var deviceManager = options.RandomAccessDeviceManager;
+    var idProvider = new IncrementalIdProvider();
+    var first = CreatePart(options, idProvider, 1, 2);
+    var shared = CreatePart(options, idProvider, 3, 4);
+    var rewritten = CreatePart(options, idProvider, 1, 2);
+    IDiskSegment<int, int> older;
+    IDiskSegment<int, int> newer;
+    using (var creator = new MultiPartDiskSegmentCreator<int, int>(options, idProvider))
+    {
+      creator.Append(first, 1, 2, 1, 2);
+      creator.Append(shared, 3, 4, 3, 4);
+      older = creator.CreateReadOnlyDiskSegment();
+    }
+    using (var creator = new MultiPartDiskSegmentCreator<int, int>(options, idProvider))
+    {
+      creator.Append(rewritten, 1, 2, 1, 2);
+      creator.Append(shared, 3, 4, 3, 4);
+      newer = creator.CreateReadOnlyDiskSegment();
+    }
+    var iteratorAttached = false;
+    try
+    {
+      older.AttachIterator();
+      iteratorAttached = true;
+      // The newer segment replaced the older one, reusing the shared part, and a later merge
+      // replaced the newer one, rewriting every part.
+      older.Drop(new HashSet<long> { shared.SegmentId });
+      newer.Drop();
+
+      Assert.Multiple(() =>
+      {
+        Assert.That(DeviceExists(deviceManager, shared), Is.True);
+        Assert.That(DeviceExists(deviceManager, first), Is.True);
+        Assert.That(DeviceExists(deviceManager, rewritten), Is.False);
+        var keyHashProvider = new KeyHashProvider<int>();
+        Assert.That(older.TryGet(3, out var value, ref keyHashProvider), Is.True);
+        Assert.That(value, Is.EqualTo(3));
+      });
+
+      older.DetachIterator();
+      iteratorAttached = false;
+
+      Assert.Multiple(() =>
+      {
+        Assert.That(DeviceExists(deviceManager, shared), Is.False);
+        Assert.That(DeviceExists(deviceManager, first), Is.False);
+        Assert.That(MultiPartMetadataExists(deviceManager, older), Is.False);
+        Assert.That(MultiPartMetadataExists(deviceManager, newer), Is.False);
+      });
+    }
+    finally
+    {
+      if (iteratorAttached)
+        older.DetachIterator();
+      deviceManager.DropStore();
+    }
+  }
+
+  /// <summary>
+  /// A snapshot iterator reads the disk segment it began with to the end, while a merge replaces it,
+  /// reusing its parts, and another merge rewrites one of them.
+  /// </summary>
+  [Test]
+  public void ASnapshotIteratorReadsPartsThatLaterMergesRewrite()
+  {
+    using var tree = new ZoneTreeFactory<int, int>(new InMemoryFileStreamProvider())
+        .SetDataDirectory("data")
+        .SetLogger(SilentTestLogger.Instance)
+        .Configure(options => options.AllowUnsafeOptionValues = true)
+        .SetMutableSegmentMaxItemCount(100_000)
+        .ConfigureDiskSegmentOptions(options =>
+        {
+          options.MinimumRecordCount = 300;
+          options.MaximumRecordCount = 700;
+        })
+        .OpenOrCreate();
+    var maintenance = tree.Maintenance;
+    void merge(int key)
+    {
+      tree.Upsert(key, key + 1);
+      maintenance.MoveMutableSegmentForward();
+      maintenance.StartMergeOperation().Join();
+    }
+    for (var key = 0; key < 20_000; key += 2)
+      tree.Upsert(key, key + 1);
+    maintenance.MoveMutableSegmentForward();
+    maintenance.StartMergeOperation().Join();
+    Assert.That(maintenance.DiskSegment.GetPartCount(), Is.GreaterThan(10));
+
+    using var iterator = tree.CreateIterator(IteratorType.Snapshot);
+    Assert.That(iterator.Next(), Is.True);
+    Assert.That(iterator.CurrentKey, Is.Zero);
+    // The first merge rewrites the first part and reuses the others; the second rewrites a part
+    // in the middle, which the first merge reused.
+    merge(1);
+    merge(10_001);
+
+    var count = 1;
+    while (iterator.Next())
+    {
+      Assert.That(iterator.CurrentKey, Is.EqualTo(2 * count));
+      ++count;
+    }
+    Assert.That(count, Is.EqualTo(10_000));
+  }
+
   static ZoneTreeOptions<int, int> CreateOptions()
   {
     var logger = new ConsoleLogger(ZoneTreeLogLevel.Error);

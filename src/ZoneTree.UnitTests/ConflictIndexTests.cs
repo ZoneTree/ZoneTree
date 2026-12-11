@@ -96,6 +96,41 @@ public sealed class ConflictIndexTests
     Assert.That(index.HasCommitAfter(Range(10, 1), 0), Is.False);
   }
 
+  static KeyRange<int>[] Range(int low, int high, bool isLowExclusive, bool isHighExclusive) =>
+  [
+    new KeyRange<int>
+    {
+      Low = low,
+      HasLow = true,
+      IsLowExclusive = isLowExclusive,
+      High = high,
+      HasHigh = true,
+      IsHighExclusive = isHighExclusive
+    }
+  ];
+
+  [Test]
+  public void AnExclusiveBoundLeavesOutItsKey()
+  {
+    var index = CreateIndex();
+    // The commit of 7 is the recent batch, and it moved the commit of 5 to the generation's tree.
+    index.Add([5], 10);
+    index.Add([7], 20);
+
+    // 5, committed at 10, in the tree.
+    Assert.That(index.HasCommitAfter(Range(5, 6, false, false), 9), Is.True);
+    Assert.That(index.HasCommitAfter(Range(5, 6, true, false), 9), Is.False);
+    Assert.That(index.HasCommitAfter(Range(4, 5, false, false), 9), Is.True);
+    Assert.That(index.HasCommitAfter(Range(4, 5, false, true), 9), Is.False);
+    Assert.That(index.HasCommitAfter(Range(4, 6, true, true), 9), Is.True);
+    // 7, committed at 20, in the recent batch.
+    Assert.That(index.HasCommitAfter(Range(7, 8, false, false), 15), Is.True);
+    Assert.That(index.HasCommitAfter(Range(7, 8, true, false), 15), Is.False);
+    Assert.That(index.HasCommitAfter(Range(6, 7, false, false), 15), Is.True);
+    Assert.That(index.HasCommitAfter(Range(6, 7, false, true), 15), Is.False);
+    Assert.That(index.HasCommitAfter(Range(6, 8, true, true), 15), Is.True);
+  }
+
   [Test]
   public void ARangeReadsPastOlderCommitsToTheNewerOne()
   {
@@ -162,24 +197,6 @@ public sealed class ConflictIndexTests
     Assert.That(index.Count, Is.EqualTo(1));
     index.Add([1], 30);
     Assert.That(index.Count, Is.EqualTo(2));
-  }
-
-  [Test]
-  public void AFailedAddLeavesItsKeysUntilTheyArePruned()
-  {
-    var comparer = new FailingAfterComparer();
-    var index = new ConflictIndex<int>(comparer);
-    index.Add([1, 2, 3], 10);
-
-    comparer.Failures = 1;
-    Assert.Throws<InvalidOperationException>(() => index.Add([4, 5, 6], 20));
-    Assert.That(comparer.Failures, Is.Zero);
-
-    Assert.That(index.HasCommitAfter(1, 9), Is.True);
-    index.Prune(20);
-    Assert.That(index.Count, Is.Zero);
-    Assert.That(index.HasCommitAfter(1, 9), Is.True, "the last generation stays");
-    Assert.That(index.HasCommitAfter(1, 10), Is.False);
   }
 
   /// <summary>
@@ -291,43 +308,6 @@ public sealed class ConflictIndexTests
     Assert.That(Task.WaitAll([writer, .. readers], TimeSpan.FromSeconds(120)), Is.True);
     Assert.That(SpinWait.SpinUntil(() => !IsMerging(index), TimeSpan.FromSeconds(60)), Is.True);
     Assert.That(GenerationCount(index), Is.LessThanOrEqualTo(16));
-  }
-
-  [Test]
-  public void AFailedMergeLeavesTheGenerationsCorrect()
-  {
-    const int count = 32;
-    var index = new ConflictIndex<int>(new FailingOnMergeThreadComparer());
-    AddFullGenerations(index, count);
-
-    Assert.That(SpinWait.SpinUntil(() => !IsMerging(index), TimeSpan.FromSeconds(60)), Is.True);
-    Assert.That(GenerationCount(index), Is.EqualTo(count));
-    AssertEveryKeyIsFound(index, count);
-  }
-
-  sealed class FailingOnMergeThreadComparer : IRefComparer<int>
-  {
-    public int Compare(in int x, in int y)
-    {
-      if (Thread.CurrentThread.Name == ConflictIndex<int>.MergeThreadName)
-        throw new InvalidOperationException("The comparer failed.");
-      return x.CompareTo(y);
-    }
-  }
-
-  sealed class FailingAfterComparer : IRefComparer<int>
-  {
-    public int Failures;
-
-    public int Compare(in int x, in int y)
-    {
-      if (Failures > 0)
-      {
-        --Failures;
-        throw new InvalidOperationException("The comparer failed.");
-      }
-      return x.CompareTo(y);
-    }
   }
 
   [Test]

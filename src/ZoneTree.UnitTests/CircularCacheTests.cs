@@ -74,6 +74,25 @@ public sealed class CircularCacheTests
     Assert.That(added, Is.EqualTo("again"));
   }
 
+  [Test]
+  public void ARecordReadSinceTheLastSweepStays()
+  {
+    var cache = new CircularCache<int>(1024, TimeSpan.Zero);
+    var read = 1;
+    var unread = 2;
+    cache.TryAdd(1, ref read);
+    cache.TryAdd(2, ref unread);
+    // The records age past their lifetime; only one of them is read again.
+    Thread.Sleep(20);
+    Assert.That(cache.TryGet(1, out _), Is.True);
+    Assert.That(cache.ReleaseInactiveCacheRecords(), Is.EqualTo(1));
+    Assert.That(cache.TryGet(2, out _), Is.False);
+    // The sweep took the read as the record's last access, and cleared it.
+    Thread.Sleep(20);
+    Assert.That(cache.ReleaseInactiveCacheRecords(), Is.EqualTo(1));
+    Assert.That(cache.TryGet(1, out _), Is.False);
+  }
+
   readonly record struct CheckedRecord(long Index, long Salt, long Check);
 
   [Test]

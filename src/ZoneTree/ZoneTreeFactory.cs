@@ -95,6 +95,19 @@ public sealed class ZoneTreeFactory<TKey, TValue>
   }
 
   /// <summary>
+  /// Sets the key prefix provider, whose prefixes must agree with the comparer.
+  /// See <see cref="ZoneTreeOptions{TKey, TValue}.KeyPrefixProvider"/>.
+  /// </summary>
+  /// <param name="keyPrefixProvider">The key prefix provider, or null for none.</param>
+  /// <returns>ZoneTree Factory</returns>
+  public ZoneTreeFactory<TKey, TValue> SetKeyPrefixProvider(
+      IKeyPrefixProvider<TKey> keyPrefixProvider)
+  {
+    Options.KeyPrefixProvider = keyPrefixProvider;
+    return this;
+  }
+
+  /// <summary>
   /// Sets the key hasher.
   /// </summary>
   /// <param name="keyHasher">The key hasher.</param>

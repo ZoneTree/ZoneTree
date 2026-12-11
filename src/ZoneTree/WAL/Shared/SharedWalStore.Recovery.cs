@@ -15,6 +15,9 @@ internal sealed partial class SharedWalStore<TKey, TValue>
     var expectedId = FirstChunkId;
     var stopped = false;
     var deletedSuffix = false;
+    // Every chunk exists before this loop, so a directory sync in it covers all their names.
+    var namesSynced = false;
+    var arena = new SharedWalRecordArena();
     foreach (var entry in paths)
     {
       if (stopped)
@@ -28,21 +31,30 @@ internal sealed partial class SharedWalStore<TKey, TValue>
       var chunk = new Chunk
       {
         Id = entry.Id, Path = entry.Path,
-        BaseSequence = WrittenSequence, LastSequence = WrittenSequence,
-        Stream = OpenChunk(entry.Path)
+        BaseSequence = WrittenSequence, LastSequence = WrittenSequence
       };
+      chunk.Stream = OpenChunk(chunk);
+      // Each checkpoint follows a directory sync that covered the chunk's name.
+      chunk.NameSynced = namesSynced || chunk.Stream.HasRecoveredCheckpoint;
+      var wasNameSynced = chunk.NameSynced;
       Chunks.Add(chunk);
-      ReadChunk(chunk, true);
+      ReadChunk(chunk, true, arena);
       stopped = !chunk.Sealed || chunk.Stream.RecoveryTruncated;
       if (!stopped)
         CloseRecoveredChunk(chunk);
+      // A checkpoint that the repair or sync above wrote synced the directory first.
+      namesSynced |= chunk.NameSynced && !wasNameSynced;
       ++expectedId;
       Current = chunk;
     }
     // Future rotation can reuse these chunk names. Persist the deletion first
     // so an abandoned suffix cannot reappear after another power loss.
     if (deletedSuffix)
+    {
       Files.SyncDirectory(DirectoryPath);
+      foreach (var chunk in Chunks)
+        chunk.NameSynced = true;
+    }
     if (Current == null)
       Current = CreateChunk(FirstChunkId, WrittenSequence);
     Current.Stream?.Seek(0, SeekOrigin.End);
@@ -58,7 +70,7 @@ internal sealed partial class SharedWalStore<TKey, TValue>
     chunk.DurableSeal = true;
   }
 
-  void ReadChunk(Chunk chunk, bool repair)
+  void ReadChunk(Chunk chunk, bool repair, SharedWalRecordArena arena)
   {
     var stream = chunk.Stream;
     stream.Seek(0, SeekOrigin.Begin);
@@ -73,13 +85,18 @@ internal sealed partial class SharedWalStore<TKey, TValue>
       stream.SetLength(start);
       chunk.Sealed = isSealed;
     }
+    // Consecutive records usually belong to one segment: its channel is looked up, and its
+    // last sequence recorded in the chunk's references, once per run.
+    long runSegmentId = 0;
+    long runSequence = 0;
+    Channel runChannel = null;
     while (stream.Position < stream.Length)
     {
       var start = stream.Position;
       SharedWalRecord record;
       try
       {
-        record = SharedWalRecord.Read(stream);
+        record = SharedWalRecord.Read(stream, arena);
       }
       catch (InvalidDataException) when (IsTornTail(start))
       {
@@ -132,10 +149,19 @@ internal sealed partial class SharedWalStore<TKey, TValue>
         }
         throw new InvalidDataException("A shared WAL record is missing or out of order.");
       }
-      ApplyRecovered(record);
-      chunk.References[record.SegmentId] = record.Sequence;
+      if (record.SegmentId != runSegmentId)
+      {
+        if (runSegmentId != 0)
+          chunk.References[runSegmentId] = runSequence;
+        runSegmentId = record.SegmentId;
+        runChannel = GetChannel(runSegmentId);
+      }
+      ApplyRecovered(runChannel, record);
+      runSequence = record.Sequence;
       chunk.LastSequence = WrittenSequence = record.Sequence;
     }
+    if (runSegmentId != 0)
+      chunk.References[runSegmentId] = runSequence;
     if (!hasHeader)
     {
       if (!repair)
@@ -146,9 +172,8 @@ internal sealed partial class SharedWalStore<TKey, TValue>
     chunk.Length = stream.Length;
   }
 
-  void ApplyRecovered(in SharedWalRecord record)
+  static void ApplyRecovered(Channel channel, in SharedWalRecord record)
   {
-    var channel = GetChannel(record.SegmentId);
     switch (record.Kind)
     {
       case SharedWalRecordKind.Data:
@@ -194,12 +219,13 @@ internal sealed partial class SharedWalStore<TKey, TValue>
     Channels.Clear();
     var written = WrittenSequence;
     WrittenSequence = BaseSequence;
+    var arena = new SharedWalRecordArena();
     foreach (var chunk in Chunks)
     {
-      chunk.Stream ??= OpenChunk(chunk.Path);
+      chunk.Stream ??= OpenChunk(chunk);
       chunk.Sealed = false;
       chunk.References.Clear();
-      ReadChunk(chunk, false);
+      ReadChunk(chunk, false, arena);
       if (chunk != Current)
         CloseRecoveredChunk(chunk);
     }
@@ -210,9 +236,9 @@ internal sealed partial class SharedWalStore<TKey, TValue>
     Current.Stream?.Seek(0, SeekOrigin.End);
   }
 
-  internal List<SharedWalRecord> Read(long id, out long maximumOpIndex)
+  internal SharedWalRecordList Read(long id, out long maximumOpIndex)
   {
-    List<SharedWalRecord> records = null;
+    SharedWalRecordList records = null;
     long maximum = 0;
     RunControl(() =>
     {
@@ -242,7 +268,12 @@ internal sealed partial class SharedWalStore<TKey, TValue>
       lock (StorageLock)
       {
         foreach (var (id, channel) in Channels)
+        {
           channel.Retired = !live.Contains(id);
+          // No segment reads a retired channel, and its records would keep their arena blocks.
+          if (channel.Retired)
+            channel.Records = new();
+        }
       }
       Reclaim();
     });
