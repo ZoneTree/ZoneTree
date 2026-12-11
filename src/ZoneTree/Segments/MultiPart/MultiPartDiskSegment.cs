@@ -335,6 +335,19 @@ public sealed class MultiPartDiskSegment<TKey, TValue> : IDiskSegment<TKey, TVal
   }
 
   public long GetFirstGreaterOrEqualPosition(in TKey key)
+      => GetFirstGreaterOrEqualPosition(in key, estimate: false);
+
+  /// <summary>
+  /// Estimates the position of the first key at or after a key from the part keys and the
+  /// part's sparse array, without reading the disk. See
+  /// <see cref="DiskSegment{TKey, TValue}.EstimateFirstGreaterOrEqualPosition"/>.
+  /// </summary>
+  internal long EstimateFirstGreaterOrEqualPosition(in TKey key)
+      => GetFirstGreaterOrEqualPosition(in key, estimate: true);
+
+  // Inlined into both callers, so the exact search keeps its code without the flag.
+  [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+  long GetFirstGreaterOrEqualPosition(in TKey key, bool estimate)
   {
     var sparseArrayLength = PartKeys.Length;
     (var right, var found) = SearchFirstGreaterOrEqualPositionInSparseArray(in key);
@@ -360,14 +373,45 @@ public sealed class MultiPartDiskSegment<TKey, TValue> : IDiskSegment<TKey, TVal
       return off2;
     }
 
-    var position = Parts[partIndex].GetFirstGreaterOrEqualPosition(in key);
-    if (position == Parts[partIndex].Length)
+    var part = Parts[partIndex];
+    var position = estimate
+        ? DiskSegmentEstimates.EstimateFirstGreaterOrEqualPosition(part, in key)
+        : part.GetFirstGreaterOrEqualPosition(in key);
+    if (position == part.Length)
       return Length;
 
     long off = 0;
     for (var i = 0; i < partIndex; ++i)
       off += Parts[i].Length;
     return off + position;
+  }
+
+  public long SeekEntry(in TKey key, out TKey foundKey, out TValue foundValue)
+  {
+    (var right, _) = SearchFirstGreaterOrEqualPositionInSparseArray(in key);
+    // Inside a part: the part searches and reads. Elsewhere the position is a part's
+    // first or last key, or the end.
+    if (right % 2 == 1 && right < PartKeys.Length)
+    {
+      var partIndex = right / 2;
+      var part = Parts[partIndex];
+      var position = part.SeekEntry(in key, out foundKey, out foundValue);
+      if (position < part.Length)
+      {
+        for (var i = 0; i < partIndex; ++i)
+          position += Parts[i].Length;
+        return position;
+      }
+    }
+    var result = GetFirstGreaterOrEqualPosition(in key);
+    if (result < Length)
+    {
+      GetEntry(result, out foundKey, out foundValue);
+      return result;
+    }
+    foundKey = default;
+    foundValue = default;
+    return result;
   }
 
   public IIndexedReader<TKey, TValue> GetIndexedReader()
@@ -395,6 +439,57 @@ public sealed class MultiPartDiskSegment<TKey, TValue> : IDiskSegment<TKey, TVal
 
     var key = Parts[partIndex].GetKey(localIndex);
     return key;
+  }
+
+  /// <summary>
+  /// A key at or a little before a position, from the part keys or the part's sparse array,
+  /// without reading the disk. See <see cref="DiskSegment{TKey, TValue}.GetKeyNear"/>.
+  /// </summary>
+  internal TKey GetKeyNear(long index)
+  {
+    long off = 0;
+    var partIndex = 0;
+    var len = Parts[partIndex].Length;
+    while (off + len <= index)
+    {
+      off += len;
+      ++partIndex;
+      len = Parts[partIndex].Length;
+    }
+    var localIndex = index - off;
+    if (localIndex == 0)
+      return PartKeys[partIndex * 2];
+    if (localIndex == len - 1)
+      return PartKeys[partIndex * 2 + 1];
+    return DiskSegmentEstimates.GetKeyNear(Parts[partIndex], localIndex);
+  }
+
+  public void GetEntry(long index, out TKey key, out TValue value)
+  {
+    long off = 0;
+    var partIndex = 0;
+    var len = Parts[partIndex].Length;
+    while (off + len <= index)
+    {
+      off += len;
+      ++partIndex;
+      len = Parts[partIndex].Length;
+    }
+    var localIndex = index - off;
+
+    if (localIndex == 0)
+    {
+      key = PartKeys[partIndex * 2];
+      value = PartValues[partIndex * 2];
+      return;
+    }
+    if (localIndex == len - 1)
+    {
+      key = PartKeys[partIndex * 2 + 1];
+      value = PartValues[partIndex * 2 + 1];
+      return;
+    }
+    Parts[partIndex].GetEntry(localIndex, out key, out value);
   }
 
   public TValue GetValue(long index)

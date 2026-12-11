@@ -1,8 +1,10 @@
+using System.IO.MemoryMappedFiles;
+
 namespace ZoneTree.AbstractFileStream;
 
 #pragma warning disable CA2215
 
-public sealed class LocalFileStream : Stream, IFileStream
+public sealed class LocalFileStream : Stream, IFileStream, IMappableFileStream
 {
   readonly FileStream FileStream;
 
@@ -20,6 +22,26 @@ public sealed class LocalFileStream : Stream, IFileStream
   public string FilePath { get; }
 
   internal FileStream BaseFileStream => FileStream;
+
+  FileMapping IMappableFileStream.MapPrefix(int length)
+  {
+    var file = MemoryMappedFile.CreateFromFile(
+        FileStream,
+        null,
+        0,
+        MemoryMappedFileAccess.ReadWrite,
+        HandleInheritability.None,
+        true);
+    try
+    {
+      return new FileMapping(file, file.CreateViewAccessor(0, length, MemoryMappedFileAccess.ReadWrite));
+    }
+    catch
+    {
+      file.Dispose();
+      throw;
+    }
+  }
 
   public override bool CanRead => FileStream.CanRead;
 
