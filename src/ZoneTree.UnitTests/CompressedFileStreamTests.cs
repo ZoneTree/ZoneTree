@@ -955,6 +955,35 @@ public sealed class CompressedFileStreamTests
   }
 
   [Test]
+  public void BlocksWrittenAfterClearingAReopenedStreamAreValidated()
+  {
+    // The in-memory provider ignores FileShare, so the test can damage the main file under the open stream.
+    var provider = new InMemoryFileStreamProvider();
+    const string path = "cleared.wal";
+    using (var stream = Open())
+      stream.Write(Content(3 * BlockSize + 100, 1));
+    using (var stream = Open())
+    {
+      // The opening validated the old blocks, and clearing writes new ones in their place in the main file.
+      stream.SetLength(0);
+      stream.Write(Content(3 * BlockSize + 100, 2));
+      using (var file = provider.CreateFileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+      {
+        // The last byte of the main file is in the payload of its last block.
+        file.Position = file.Length - 1;
+        var last = (byte)file.ReadByte();
+        file.Position = file.Length - 1;
+        file.WriteByte((byte)~last);
+      }
+      Assert.Throws<InvalidDataException>(() => ReadAll(stream));
+    }
+
+    // Without compression, a damaged payload decompresses as is, so only the checksum can find it.
+    CompressedFileStream Open() => new(
+        SilentTestLogger.Instance, provider, path, BlockSize, false, TimeSpan.Zero, CompressionMethod.None, 0);
+  }
+
+  [Test]
   public void TailFormatDescriptorSurvivesCheckpointClearing([Values] Tail tail)
   {
     using var context = new Context(tail, nameof(TailFormatDescriptorSurvivesCheckpointClearing));
