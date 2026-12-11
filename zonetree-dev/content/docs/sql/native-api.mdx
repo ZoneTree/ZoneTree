@@ -45,7 +45,7 @@ using var orders = ZoneTreeSqlDatabase.Open(new ZoneTreeSqlOptions
 using var scratch = ZoneTreeSqlDatabase.OpenInMemory();
 ```
 
-Opening a path that is already open in the process returns the same database, counted by reference: the last `Dispose` closes it. Another process cannot open it while it is open. [Storage layouts](/docs/sql/transactions-and-storage/#storage-layouts) covers single-file and read-only databases.
+Opening a path that is already open in the process returns the same database, counted by reference: the last `Dispose` closes it. Another process cannot open it while it is open. [Storage layouts](transactions-and-storage.mdx#storage-layouts) covers single-file and read-only databases.
 
 <ExpandablePanel title="ZoneTreeSqlOptions reference" class="zt-guide-reference">
   <dl class="zt-guide-definitions">
@@ -165,7 +165,7 @@ catch
 }
 ```
 
-SQL works too: `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `ROLLBACK TO`, `BEGIN READ ONLY`, and `BEGIN ISOLATION LEVEL SNAPSHOT`. [Transactions and storage](/docs/sql/transactions-and-storage/) explains isolation and conflicts.
+SQL works too: `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `ROLLBACK TO`, `BEGIN READ ONLY`, and `BEGIN ISOLATION LEVEL SNAPSHOT`. [Transactions and storage](transactions-and-storage.mdx) explains isolation and conflicts.
 
 ## Errors
 
@@ -226,7 +226,7 @@ CREATE TABLE cities (name TEXT COLLATE turkish);
 
 ## Maintenance
 
-ZoneTree merges segments in the background. `db.Checkpoint()` writes the memory segments to disk and waits for the merges; `VACUUM` also merges the disk segments into one. `db.IsMerging` tells whether a merge runs, and `db.CancelMerges()` stops the running merges. [Checkpoints, VACUUM, and backups](/docs/sql/transactions-and-storage/#checkpoints-vacuum-and-backups) has the details.
+ZoneTree merges segments in the background. `db.Checkpoint()` writes the memory segments to disk and waits for the merges; `VACUUM` also merges the disk segments into one. `db.IsMerging` tells whether a merge runs, and `db.CancelMerges()` stops the running merges. [Checkpoints, VACUUM, and backups](transactions-and-storage.mdx#checkpoints-vacuum-and-backups) has the details.
 
 <Panel class="p-0 zt-guide-next-panel" bodyClass="p-5">
   <strong>Using ADO.NET or Dapper?</strong>
