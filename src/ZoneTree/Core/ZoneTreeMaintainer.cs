@@ -24,11 +24,14 @@ public sealed class ZoneTreeMaintainer<TKey, TValue> : IMaintainer, IDisposable
 
   volatile bool RestartMerge;
 
-  CancellationTokenSource PeriodicTimerCancellationTokenSource = new();
+  CancellationTokenSource PeriodicCacheCleanupTimerCancellationTokenSource = new();
+  CancellationTokenSource PeriodicCompactionTimerCancellationTokenSource = new();
 
   readonly ConcurrentDictionary<int, Thread> MergerThreads = new();
 
-  volatile bool isPeriodicTimerRunning;
+  volatile bool isPeriodicCacheCleanupTimerRunning;
+
+  volatile bool isPeriodicCompactionTimerRunning;
 
   volatile bool IsDisposing;
 
@@ -57,13 +60,13 @@ public sealed class ZoneTreeMaintainer<TKey, TValue> : IMaintainer, IDisposable
   /// <inheritdoc/>
   public bool EnableInactiveCacheCleanup
   {
-    get => isPeriodicTimerRunning;
+    get => isPeriodicCacheCleanupTimerRunning;
     set
     {
-      if (value && !isPeriodicTimerRunning)
-        StartPeriodicTimer();
+      if (value && !isPeriodicCacheCleanupTimerRunning)
+        StartPeriodicCacheCleanupTimer();
       else if (!value)
-        StopPeriodicTimer();
+        StopPeriodicCacheCleanupTimer();
     }
   }
 
@@ -72,6 +75,22 @@ public sealed class ZoneTreeMaintainer<TKey, TValue> : IMaintainer, IDisposable
 
   /// <inheritdoc/>
   public TimeSpan InactiveBlockCacheCleanupInterval { get; set; } = TimeSpan.FromSeconds(30);
+
+  /// <inheritdoc/>
+  public bool EnablePeriodicCompaction
+  {
+    get => isPeriodicCompactionTimerRunning;
+    set
+    {
+      if (value && !isPeriodicCompactionTimerRunning)
+        StartPeriodicCompactionTimer();
+      else if (!value)
+        StopPeriodicCompactionTimer();
+    }
+  }
+
+  /// <inheritdoc/>
+  public TimeSpan PeriodicCompactionInterval { get; set; } = TimeSpan.FromMinutes(60);
 
   /// <summary>
   /// Creates a ZoneTreeMaintainer.
@@ -88,7 +107,7 @@ public sealed class ZoneTreeMaintainer<TKey, TValue> : IMaintainer, IDisposable
     Maintenance = zoneTree.Maintenance;
     AttachEvents();
     if (startJobForCleaningInactiveBlockCaches)
-      StartPeriodicTimer();
+      StartPeriodicCacheCleanupTimer();
   }
 
   void AttachEvents()
@@ -104,9 +123,6 @@ public sealed class ZoneTreeMaintainer<TKey, TValue> : IMaintainer, IDisposable
   void OnZoneTreeIsDisposing(IZoneTreeMaintenance<TKey, TValue> zoneTree)
   {
     Trace("ZoneTree is disposing. ZoneTreeMaintainer disposal started.");
-    IsDisposing = true;
-    PeriodicTimerCancellationTokenSource.Cancel();
-    WaitForBackgroundThreads();
     Dispose();
     Trace("ZoneTreeMaintainer is disposed.");
   }
@@ -336,26 +352,26 @@ public sealed class ZoneTreeMaintainer<TKey, TValue> : IMaintainer, IDisposable
     }
   }
 
-  void StopPeriodicTimer()
+  void StopPeriodicCacheCleanupTimer()
   {
-    PeriodicTimerCancellationTokenSource.Cancel();
-    isPeriodicTimerRunning = false;
-    PeriodicTimerCancellationTokenSource = new();
+    PeriodicCacheCleanupTimerCancellationTokenSource.Cancel();
+    isPeriodicCacheCleanupTimerRunning = false;
+    PeriodicCacheCleanupTimerCancellationTokenSource = new();
   }
 
-  void StartPeriodicTimer()
+  void StartPeriodicCacheCleanupTimer()
   {
-    if (isPeriodicTimerRunning)
-      StopPeriodicTimer();
-    isPeriodicTimerRunning = true;
+    if (isPeriodicCacheCleanupTimerRunning)
+      StopPeriodicCacheCleanupTimer();
+    isPeriodicCacheCleanupTimerRunning = true;
     // Capture the token before the timer task starts.
     // The task can start after this maintainer is disposed,
     // when reading the disposed token source would throw.
-    var cancellationToken = PeriodicTimerCancellationTokenSource.Token;
-    Task.Run(() => RunPeriodicTimer(cancellationToken));
+    var cancellationToken = PeriodicCacheCleanupTimerCancellationTokenSource.Token;
+    Task.Run(() => RunPeriodicCacheCleanupTimer(cancellationToken));
   }
 
-  async Task RunPeriodicTimer(CancellationToken cancellationToken)
+  async Task RunPeriodicCacheCleanupTimer(CancellationToken cancellationToken)
   {
     using var timer = new PeriodicTimer(InactiveBlockCacheCleanupInterval);
     while (await timer.WaitForNextTickAsync(cancellationToken))
@@ -376,6 +392,34 @@ public sealed class ZoneTreeMaintainer<TKey, TValue> : IMaintainer, IDisposable
     }
   }
 
+  void StopPeriodicCompactionTimer()
+  {
+    PeriodicCompactionTimerCancellationTokenSource.Cancel();
+    isPeriodicCompactionTimerRunning = false;
+    PeriodicCompactionTimerCancellationTokenSource = new();
+  }
+
+  void StartPeriodicCompactionTimer()
+  {
+    if (isPeriodicCompactionTimerRunning)
+      StopPeriodicCompactionTimer();
+    isPeriodicCompactionTimerRunning = true;
+    var cancellationToken = PeriodicCompactionTimerCancellationTokenSource.Token;
+    Task.Run(() => RunPeriodicCompactionTimer(cancellationToken));
+  }
+
+  async Task RunPeriodicCompactionTimer(CancellationToken cancellationToken)
+  {
+    using var timer = new PeriodicTimer(PeriodicCompactionInterval);
+    while (await timer.WaitForNextTickAsync(cancellationToken))
+    {
+      if (IsDisposing || cancellationToken.IsCancellationRequested)
+        break;
+      try { EvictToDisk(); }
+      catch (Exception e) { Logger.LogError("Periodic compaction failed.", e); }
+    }
+  }
+
   void Trace(string msg)
   {
     Logger.LogTrace(msg);
@@ -389,15 +433,18 @@ public sealed class ZoneTreeMaintainer<TKey, TValue> : IMaintainer, IDisposable
   }
 
   /// <summary>
-  /// Waits for tracked merge threads, stops periodic cache cleanup, detaches
-  /// event handlers, and disposes this maintainer.
+  /// Stops periodic compaction and waits for tracked merge threads before stopping
+  /// cache cleanup. Detaches event handlers and disposes this maintainer.
   /// </summary>
   public void Dispose()
   {
     IsDisposing = true;
+    PeriodicCompactionTimerCancellationTokenSource.Cancel();
     WaitForBackgroundThreads();
-    PeriodicTimerCancellationTokenSource.Cancel();
-    PeriodicTimerCancellationTokenSource.Dispose();
+    PeriodicCacheCleanupTimerCancellationTokenSource.Cancel();
+    WaitForBackgroundThreads();
+    PeriodicCacheCleanupTimerCancellationTokenSource.Dispose();
+    PeriodicCompactionTimerCancellationTokenSource.Dispose();
     Maintenance.OnMutableSegmentMovedForward -= OnMutableSegmentMovedForward;
     Maintenance.OnDiskSegmentActivated -= OnDiskSegmentActivated;
     Maintenance.OnMergeOperationEnded -= OnMergeOperationEnded;

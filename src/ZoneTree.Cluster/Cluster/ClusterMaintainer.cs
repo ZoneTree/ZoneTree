@@ -18,8 +18,10 @@ internal sealed class ClusterMaintainer : IMaintainer
   int minimumBottomSegmentsToMerge = 4;
   double bottomSegmentsSizeRatio = 2;
   bool enableInactiveCacheCleanup;
+  bool enablePeriodicCompaction;
   TimeSpan blockCacheLifetime = TimeSpan.FromMinutes(1);
   TimeSpan inactiveBlockCacheCleanupInterval = TimeSpan.FromSeconds(30);
+  TimeSpan periodicCompactionInterval = TimeSpan.FromMinutes(60);
 
   internal ClusterMaintainer(ZoneTreeCluster cluster, IEnumerable<Column> columns, bool followsNewColumns)
   {
@@ -44,8 +46,10 @@ internal sealed class ClusterMaintainer : IMaintainer
     minimumBottomSegmentsToMerge = first.MinimumBottomSegmentsToMerge;
     bottomSegmentsSizeRatio = first.BottomSegmentsSizeRatio;
     enableInactiveCacheCleanup = first.EnableInactiveCacheCleanup;
+    enablePeriodicCompaction = first.EnablePeriodicCompaction;
     blockCacheLifetime = first.BlockCacheLifetime;
     inactiveBlockCacheCleanupInterval = first.InactiveBlockCacheCleanupInterval;
+    periodicCompactionInterval = first.PeriodicCompactionInterval;
   }
 
   /// <summary>Starts maintaining a column that opened after this maintainer was created.</summary>
@@ -62,6 +66,8 @@ internal sealed class ClusterMaintainer : IMaintainer
       maintainer.BottomSegmentsSizeRatio = bottomSegmentsSizeRatio;
       maintainer.BlockCacheLifetime = blockCacheLifetime;
       maintainer.InactiveBlockCacheCleanupInterval = inactiveBlockCacheCleanupInterval;
+      maintainer.PeriodicCompactionInterval = periodicCompactionInterval;
+      maintainer.EnablePeriodicCompaction = enablePeriodicCompaction;
       maintainer.EnableInactiveCacheCleanup = enableInactiveCacheCleanup;
       Maintainers.Add(column, maintainer);
     }
@@ -158,6 +164,18 @@ internal sealed class ClusterMaintainer : IMaintainer
     {
       Set(() => inactiveBlockCacheCleanupInterval = value, maintainer => maintainer.InactiveBlockCacheCleanupInterval = value);
     }
+  }
+
+  public bool EnablePeriodicCompaction
+  {
+    get => enablePeriodicCompaction;
+    set => Set(() => enablePeriodicCompaction = value, maintainer => maintainer.EnablePeriodicCompaction = value);
+  }
+
+  public TimeSpan PeriodicCompactionInterval
+  {
+    get => periodicCompactionInterval;
+    set => Set(() => periodicCompactionInterval = value, maintainer => maintainer.PeriodicCompactionInterval = value);
   }
 
   public void TryCancelBackgroundThreads()

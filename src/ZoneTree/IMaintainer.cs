@@ -46,7 +46,7 @@ public interface IMaintainer : IDisposable
   double BottomSegmentsSizeRatio { get; set; }
 
   /// <summary>
-  /// Gets or sets a value indicating whether a periodic cleanup job is enabled to release 
+  /// Gets or sets a value indicating whether a periodic cleanup job is enabled to release
   /// unused block and key/value caches in disk segments.
   /// Toggling this property starts or stops the associated periodic timer.
   /// Maintainers created with <c>zoneTree.CreateMaintainer()</c> start this job by default.
@@ -65,6 +65,18 @@ public interface IMaintainer : IDisposable
   /// The default value is 30 seconds.
   /// </summary>
   TimeSpan InactiveBlockCacheCleanupInterval { get; set; }
+
+  /// <summary>
+  /// Starts or stops periodic calls to <see cref="EvictToDisk"/> independently of cache cleanup.
+  /// The default is <see langword="false"/>.
+  /// </summary>
+  bool EnablePeriodicCompaction { get; set; }
+
+  /// <summary>
+  /// The interval between calls to <see cref="EvictToDisk"/> when periodic compaction is enabled.
+  /// The timer reads the interval when enabled. The default is 60 minutes.
+  /// </summary>
+  TimeSpan PeriodicCompactionInterval { get; set; }
 
   /// <summary>
   /// Attempts to cancel all background threads associated with the maintainer.
@@ -94,8 +106,8 @@ public interface IMaintainer : IDisposable
   /// Evicts in-memory data to disk by advancing the mutable segment and initiating a merge process.
   /// </summary>
   /// <remarks>
-  /// This operation is crucial for freeing up memory by transferring data from the mutable in-memory segment 
-  /// to disk storage. It advances the current mutable segment, ensuring all in-memory data is properly prepared 
+  /// This operation is crucial for freeing up memory by transferring data from the mutable in-memory segment
+  /// to disk storage. It advances the current mutable segment, ensuring all in-memory data is properly prepared
   /// for disk storage, and then initiates the merging process to maintain the efficiency and integrity of the LSM tree.
   /// </remarks>
   void EvictToDisk();
