@@ -1,14 +1,39 @@
+using ZoneTree.AbstractFileStream;
+using ZoneTree.Core;
+
 namespace ZoneTree.UnitTests;
 
 public sealed class MaintainerTimerTests
 {
   [Test]
+  public void PeriodicCompactionWorksWithCacheCleanupDisabled()
+  {
+    using var tree = new ZoneTreeFactory<int, int>(new InMemoryFileStreamProvider())
+        .SetDataDirectory("data")
+        .Create();
+    using IMaintainer maintainer = new ZoneTreeMaintainer<int, int>(tree, startJobForCleaningInactiveBlockCaches: false)
+    {
+      MergeThreshold = int.MaxValue
+    };
+    Assert.That(maintainer.EnablePeriodicCompaction, Is.False);
+    Assert.That(maintainer.PeriodicCompactionInterval, Is.EqualTo(TimeSpan.FromMinutes(60)));
+
+    tree.Upsert(1, 10);
+    maintainer.PeriodicCompactionInterval = TimeSpan.FromMilliseconds(20);
+    maintainer.EnablePeriodicCompaction = true;
+    Assert.That(maintainer.EnableInactiveCacheCleanup, Is.False);
+
+    Assert.That(
+        SpinWait.SpinUntil(() => tree.Maintenance.DiskSegment.Length == 1, TimeSpan.FromSeconds(10)),
+        Is.True);
+    Assert.That(tree.Maintenance.MutableSegmentRecordCount, Is.Zero);
+    Assert.That(tree.TryGet(1, out var value), Is.True);
+    Assert.That(value, Is.EqualTo(10));
+  }
+
+  [Test]
   public void MaintainerDisposedBeforeTimerTaskStartsDoesNotFailInBackground()
   {
-    var dataPath = "data/MaintainerDisposedBeforeTimerTaskStartsDoesNotFailInBackground";
-    if (Directory.Exists(dataPath))
-      Directory.Delete(dataPath, true);
-
     var disposedTokenSourceErrors = 0;
     void OnUnobservedTaskException(object sender, UnobservedTaskExceptionEventArgs e)
     {
@@ -24,9 +49,9 @@ public sealed class MaintainerTimerTests
     TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
     try
     {
-      using var zoneTree = new ZoneTreeFactory<int, int>()
-          .SetDataDirectory(dataPath)
-          .OpenOrCreate();
+      using var zoneTree = new ZoneTreeFactory<int, int>(new InMemoryFileStreamProvider())
+          .SetDataDirectory("data")
+          .Create();
 
       // Every pool thread blocks, and work stays queued behind them, so the maintainer's timer task,
       // queued after that work, starts only once the workers are released, after the maintainer is
