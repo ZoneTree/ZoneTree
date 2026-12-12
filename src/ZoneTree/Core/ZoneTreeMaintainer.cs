@@ -123,10 +123,6 @@ public sealed class ZoneTreeMaintainer<TKey, TValue> : IMaintainer, IDisposable
   void OnZoneTreeIsDisposing(IZoneTreeMaintenance<TKey, TValue> zoneTree)
   {
     Trace("ZoneTree is disposing. ZoneTreeMaintainer disposal started.");
-    IsDisposing = true;
-    PeriodicCacheCleanupTimerCancellationTokenSource.Cancel();
-    PeriodicCompactionTimerCancellationTokenSource.Cancel();
-    WaitForBackgroundThreads();
     Dispose();
     Trace("ZoneTreeMaintainer is disposed.");
   }
@@ -437,15 +433,16 @@ public sealed class ZoneTreeMaintainer<TKey, TValue> : IMaintainer, IDisposable
   }
 
   /// <summary>
-  /// Waits for tracked merge threads, stops periodic maintenance, detaches
-  /// event handlers, and disposes this maintainer.
+  /// Stops periodic compaction and waits for tracked merge threads before stopping
+  /// cache cleanup. Detaches event handlers and disposes this maintainer.
   /// </summary>
   public void Dispose()
   {
     IsDisposing = true;
+    PeriodicCompactionTimerCancellationTokenSource.Cancel();
     WaitForBackgroundThreads();
     PeriodicCacheCleanupTimerCancellationTokenSource.Cancel();
-    PeriodicCompactionTimerCancellationTokenSource.Cancel();
+    WaitForBackgroundThreads();
     PeriodicCacheCleanupTimerCancellationTokenSource.Dispose();
     PeriodicCompactionTimerCancellationTokenSource.Dispose();
     Maintenance.OnMutableSegmentMovedForward -= OnMutableSegmentMovedForward;
