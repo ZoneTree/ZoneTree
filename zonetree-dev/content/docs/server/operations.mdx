@@ -1,0 +1,138 @@
+---
+title: Operations
+description: Operate ZoneTree.Sql.Server. Collect its metrics with OpenTelemetry or dotnet-counters, log slow statements, watch sessions, back databases up online, checkpoint, bound the memory plans keep, drain for restarts, and tune a host for latency.
+---
+
+<SectionHeader
+  class="zt-guide-intro"
+  eyebrow="ZONETREE.SQL.SERVER / OPERATIONS"
+  title="Watch it, back it up, keep it fast"
+  titleTag="h1"
+  titleId="server-operations-title"
+  subtitle="What a running server reports, how its databases are backed up while they serve, how memory moves to disk, and what a host can do for its latency."/>
+
+<Grid columns="1" columnsMd="3" class="gap-3 zt-guide-outcomes">
+  <Panel tone="accent" variant="surface" class="p-0" bodyClass="p-4"
+    ><strong>Standard metrics</strong>
+    <p>System.Diagnostics.Metrics, so OpenTelemetry and dotnet-counters read them.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>Online backups</strong>
+    <p>One commit's copy of a database, while sessions read and write.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>Graceful restarts</strong>
+    <p>A drain lets running work finish, and rolls back only what outlasts it.</p></Panel>
+</Grid>
+
+## Metrics
+
+A server hosted in an application publishes under the meter `ZoneTree.Sql.Server`, beside
+PureGate.Socket's `PureGate.Socket`, which counts connections, bytes, and request durations.
+Nothing is measured until a listener subscribes.
+
+| Instrument | Unit | Measures |
+| --- | --- | --- |
+| `ztsql.server.execute.duration` | s | Each execute request, from its start on the server to its response (histogram) |
+| `ztsql.server.statements` | statements | Statements run |
+| `ztsql.server.errors` | errors | Failed statements and requests, tagged `error.code`; conflicts are `Busy` |
+| `ztsql.server.rows.sent` | rows | Result rows sent to clients |
+| `ztsql.server.connections`, `ztsql.server.sessions` | | Open connections and sessions |
+| `ztsql.server.transactions` | | Sessions in an explicit transaction |
+| `ztsql.server.transactions.oldest.age` | s | The oldest open transaction: the row versions it may read stay until it ends |
+
+```csharp
+builder.Services.AddOpenTelemetry().WithMetrics(m => m
+    .AddMeter(ZoneTreeSqlServer.MeterName, "PureGate.Socket")
+    .AddOtlpExporter());
+```
+
+```sh
+dotnet-counters monitor --name MyApp --counters ZoneTree.Sql.Server,PureGate.Socket
+```
+
+ztsqld is a Native AOT executable without EventPipe, so collectors cannot attach to it. It
+reports through its log, the slow-statement log, and `zt_sessions()`.
+
+## The slow-statement log
+
+A request that runs at least `SlowStatementThreshold` is reported, after its response is ready,
+to `SlowStatementLog` with its session, user, client address, database, SQL, duration, statements,
+rows, and error. ztsqld sets the threshold from `slowStatementMs` and writes a line to its log:
+
+```text
+2026-12-12T09:14:03.512Z warn  slow statement ms=142.7 session=17 user=app client=10.0.0.4:51022 database=shop statements=1 rows=2048 error=- sql="SELECT ..."
+```
+
+A literal `PASSWORD` string is masked. For what runs now rather than what ran,
+`zt_sessions()` lists every session with its statement and how long it has run; see
+[Administration](administration.mdx#live-views).
+
+## Backups
+
+`BACKUP DATABASE` copies a database while sessions go on reading and writing. The copy holds the
+database at one commit: every commit that returned before the backup began, none that began
+after it, and each transaction whole or not at all. Disk segments are copied as files and memory
+segments written out, so no row is rewritten, and the copy appears only once it is complete.
+
+```sql
+BACKUP DATABASE shop;                          -- ztsqld names it shop-<UTC time>
+BACKUP DATABASE shop TO 'nightly-2026-12-12' AS SINGLE FILE;
+```
+
+ztsqld places backups under `backups/` in its data root and returns the path. A backup is a
+database: open it with ztsql, or copy it into `databases/` to serve it at the next start. A
+hosting application decides where its backups go in `BackupDatabaseAsync`.
+
+## Checkpoints and memory
+
+Commits go to each database's write-ahead log and to memory segments, which move to disk as they
+fill. A database that writes little would keep its recent records in memory, and a long log to
+replay at open, so a background checkpoint moves them every 60 minutes; ztsqld's
+`checkpointIntervalSeconds` changes that, `0` turns it off. An Owner can run one at once:
+
+```sql
+PRAGMA wal_checkpoint;          -- starts moving the records in memory to disk, and returns
+PRAGMA wal_checkpoint(FULL);    -- moves them all and waits for the merges
+```
+
+Both return `busy`, `log` (the records that were in memory), and `checkpointed` (those on disk
+by the time it returned).
+
+A prepared statement keeps its plan, and the plan its batches, so it runs again without planning
+or allocating them. A plan whose batches would hold more than `planBufferLimit`, 16 MiB by default, such
+as a join of dozens of tables, is released after it runs and planned again next time; `0` keeps
+every plan. [Storage settings](ztsqld.mdx#storage-settings) lists the rest.
+
+## Drains and restarts
+
+`SIGTERM`, `SHUTDOWN`, or an administrator's drain stops ztsqld gracefully: it accepts no new
+connections or sessions, lets running statements and transactions finish within the drain
+timeout, rolls back the rest, checkpoints and closes the databases, and exits with 0. A client's
+next request fails with the reason that the server is shutting down, and the client connects
+again once the server is back.
+
+## Tuning a host for latency
+
+- **Deep CPU idle states** can take up to a millisecond to wake from, and a request that wakes a
+  sleeping core waits for it. On the benchmark machine they moved a range query's p99 from about
+  100 µs to 500 µs. Cap them as for any database: a `latency-performance` tuned profile,
+  `cpupower idle-set`, or a PM QoS request through `/dev/cpu_dma_latency`.
+- **Inline socket completions** (`DOTNET_SYSTEM_NET_SOCKETS_INLINE_COMPLETIONS=1`) complete TCP
+  reads and writes on .NET's socket threads instead of the thread pool. A point query over TCP ran
+  about 15% faster, with p99 down from about 40 µs to 17 µs. Those threads are few, and with TLS
+  they also decrypt, so measure under your own load. Unix sockets do not need it.
+- **Unix sockets** skip TCP and TLS altogether, for clients on the same machine.
+
+<Panel class="p-0 zt-guide-next-panel" bodyClass="p-5">
+  <strong>See the numbers</strong>
+  <p>
+    Latency and throughput through the server, and how its results are checked
+    against the engine.
+  </p>
+  <Flex wrap="true" class="gap-3"
+    ><BtnLink
+      href="/docs/server/performance/"
+      tone="accent"
+      icon="tabler:arrow-right"
+      iconPosition="end"
+      >Performance</BtnLink></Flex>
+</Panel>

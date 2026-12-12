@@ -1,0 +1,246 @@
+---
+title: ZoneTree.Sql.Server
+description: ZoneTree.Sql.Server is the database server for ZoneTree.Sql. Share databases with any number of processes over TCP or a Unix socket, through a native client, ADO.NET, Dapper, or the ztsql shell. Run it as ztsqld or host it in your application.
+layout:
+  fullWidth: true
+  showToc: false
+---
+
+<div class="zt-docs-overview">
+  <Grid
+    columns="1"
+    columnsLg="minmax(0, .9fr) minmax(0, 1.1fr)"
+    class="zt-docs-intro"
+    alignItems="center"
+  >
+    <header class="zt-docs-welcome">
+      <SectionHeader
+        eyebrow="ZONETREE.SQL OVER THE NETWORK"
+        title="ZoneTree.Sql.Server documentation"
+        titleTag="h1"
+        titleId="server-docs-title"
+        subtitle="The database server for ZoneTree.Sql. Share its databases with any number of processes and machines over TCP or a Unix socket: run ztsqld, a standalone native executable, or host the server in your own application."/>
+      <Flex wrap="true" class="gap-3 zt-docs-actions">
+        <BtnLink
+          href="/docs/server/getting-started/"
+          tone="accent"
+          icon="tabler:arrow-right"
+          iconPosition="end"
+          >Get started</BtnLink>
+        <BtnLink href="/docs/server/ztsqld/" variant="outline" tone="neutral"
+          >Run ztsqld</BtnLink>
+      </Flex>
+      <dl class="zt-docs-principles">
+        <div>
+          <dt>The same results as in process</dt>
+          <dd>
+            A statement returns the same rows, types, and errors through the
+            server as it does embedded: SQLite's sqllogictest corpus matches
+            byte for byte.
+          </dd>
+        </div>
+        <div>
+          <dt>Low latency</dt>
+          <dd>
+            A point query takes 10.8 µs at the median over a Unix socket. A
+            repeated statement sends only its number and parameters.
+          </dd>
+        </div>
+        <div>
+          <dt>Secure by default</dt>
+          <dd>
+            SCRAM-SHA-256 passwords that never travel, TLS and mutual TLS, and
+            per-database roles. No network exposure without both.
+          </dd>
+        </div>
+      </dl>
+    </header>
+
+    <Panel
+      class="p-0 zt-docs-example"
+      bodyClass="p-0 min-w-0"
+      aria-labelledby="server-example-title"
+    >
+      <Flex align="center" justify="between" class="zt-docs-example-heading">
+        <h2 id="server-example-title">
+          <Icon name="tabler:plug-connected"/> Query a server
+        </h2>
+        <span>C# / .NET</span>
+      </Flex>
+      <div class="zt-docs-install">
+```sh
+dotnet add package ZoneTree.Sql.Client
+```
+      </div>
+      <div class="zt-docs-example-code">
+```csharp
+using ZoneTree.Sql.Client;
+
+await using var client = await ZoneTreeSqlClient.ConnectAsync(
+    "Server=localhost;Database=shop;User=app;Password=...");
+await using var session = await client.OpenSessionAsync();
+
+await session.ExecuteAsync(
+    "INSERT INTO products (name, price) VALUES (?1, ?2)", "Keyboard", 49.90m);
+
+var query = session.Prepare("SELECT name, price FROM products WHERE price < ?1");
+query.Bind(1, 100m);
+while (await query.StepAsync())
+    Console.WriteLine($"{query.GetString(0)}: {query.GetDecimal(1)}");
+```
+      </div>
+      <p class="zt-docs-example-note">
+        One connection carries any number of sessions, and the second run of a
+        statement sends only its number and parameters.
+        <a href="/docs/server/client/"
+          >The client <Icon name="tabler:arrow-right"/></a>
+      </p>
+    </Panel>
+  </Grid>
+
+  <section class="zt-docs-section" aria-labelledby="server-paths-title">
+    <SectionHeader
+      eyebrow="A PRACTICAL LEARNING PATH"
+      title="From a first server to a production deployment."
+      titleId="server-paths-title"
+      subtitle="New to ZoneTree.Sql.Server? Follow these three guides in order."/>
+    <Grid columns="1" columnsLg="3" class="gap-4 zt-docs-paths">
+      <DocCard
+        number="01 / FIRST RUN"
+        title="Run a server"
+        summary="Start ztsqld, create a database and a user with SQL, then connect a C# application and read the same data with Dapper."
+        href="/docs/server/getting-started/"
+        icon="tabler:rocket"
+        label="Run the first example"/>
+      <DocCard
+        number="02 / CONNECT"
+        title="Use the client"
+        summary="Connection strings, sessions, prepared statements, transactions in one round trip, large values, and ADO.NET with Dapper."
+        href="/docs/server/client/"
+        icon="tabler:plug-connected"
+        label="The client"/>
+      <DocCard
+        number="03 / PRODUCTION"
+        title="Secure it"
+        summary="Users and roles, TLS and mutual TLS, users bound to client certificates, and logins by operating system user."
+        href="/docs/server/security/"
+        icon="tabler:shield-lock"
+        label="Security"/>
+    </Grid>
+  </section>
+
+  <section class="zt-docs-section" aria-labelledby="server-guides-title">
+    <SectionHeader
+      eyebrow="FIND THE GUIDE FOR THE JOB"
+      title="What are you working on?"
+      titleId="server-guides-title"
+      subtitle="Jump to the client, the daemon, or the operational task in front of you."/>
+    <Grid columns="1" columnsMd="2" columnsXl="3" class="gap-4 zt-docs-topics">
+      <Panel
+        bodyClass="p-5"
+        class="p-0 zt-docs-topic"
+        aria-labelledby="server-connect-title"
+      >
+        <Icon name="tabler:plug-connected" class="zt-docs-topic-icon"/>
+        <h3 id="server-connect-title">Connect from .NET</h3>
+        <p>A native API shaped like ZoneTree.Sql's, and an ADO.NET provider.</p>
+        <ul class="list-none p-0 m-0">
+          <li><a href="/docs/server/client/#connection-strings">Connection strings</a></li>
+          <li><a href="/docs/server/client/#sessions-and-statements">Sessions and statements</a></li>
+          <li><a href="/docs/server/client/#atomic-batches">Transactions in one round trip</a></li>
+          <li><a href="/docs/server/client/#dapper">Query with Dapper</a></li>
+        </ul>
+      </Panel>
+      <Panel
+        bodyClass="p-5"
+        class="p-0 zt-docs-topic"
+        aria-labelledby="server-daemon-title"
+      >
+        <Icon name="tabler:server" class="zt-docs-topic-icon"/>
+        <h3 id="server-daemon-title">Run ztsqld</h3>
+        <p>One native executable that serves every database of a data root.</p>
+        <ul class="list-none p-0 m-0">
+          <li><a href="/docs/server/ztsqld/#install">Install ztsqld</a></li>
+          <li><a href="/docs/server/ztsqld/#configuration">Configuration</a></li>
+          <li><a href="/docs/server/ztsqld/#storage-settings">Storage settings</a></li>
+          <li><a href="/docs/server/ztsqld/#systemd-and-docker">systemd and Docker</a></li>
+        </ul>
+      </Panel>
+      <Panel
+        bodyClass="p-5"
+        class="p-0 zt-docs-topic"
+        aria-labelledby="server-security-title"
+      >
+        <Icon name="tabler:shield-lock" class="zt-docs-topic-icon"/>
+        <h3 id="server-security-title">Secure the server</h3>
+        <p>Decide who connects, from where, and what each user may do.</p>
+        <ul class="list-none p-0 m-0">
+          <li><a href="/docs/server/security/#users-and-roles">Users and roles</a></li>
+          <li><a href="/docs/server/security/#tls">TLS</a></li>
+          <li><a href="/docs/server/security/#mutual-tls">Mutual TLS and certificate-only users</a></li>
+          <li><a href="/docs/server/security/#peer-logins">Logins by operating system user</a></li>
+        </ul>
+      </Panel>
+      <Panel
+        bodyClass="p-5"
+        class="p-0 zt-docs-topic"
+        aria-labelledby="server-admin-title"
+      >
+        <Icon name="tabler:users" class="zt-docs-topic-icon"/>
+        <h3 id="server-admin-title">Administer</h3>
+        <p>Databases, users, grants, and sessions, from any client.</p>
+        <ul class="list-none p-0 m-0">
+          <li><a href="/docs/server/administration/#statements">Administration statements</a></li>
+          <li><a href="/docs/server/administration/#live-views">Live views such as zt_sessions()</a></li>
+          <li><a href="/docs/server/administration/#the-client-api">The client API</a></li>
+          <li><a href="/docs/server/administration/#ztsql">The ztsql commands</a></li>
+        </ul>
+      </Panel>
+      <Panel
+        bodyClass="p-5"
+        class="p-0 zt-docs-topic"
+        aria-labelledby="server-host-title"
+      >
+        <Icon name="tabler:code" class="zt-docs-topic-icon"/>
+        <h3 id="server-host-title">Host it in your app</h3>
+        <p>Serve a database your application already has open.</p>
+        <ul class="list-none p-0 m-0">
+          <li><a href="/docs/server/hosting/#start-a-server">Start a server</a></li>
+          <li><a href="/docs/server/hosting/#options">Options and limits</a></li>
+          <li><a href="/docs/server/hosting/#users">Your own user store</a></li>
+          <li><a href="/docs/server/hosting/#administration">Administration through your code</a></li>
+        </ul>
+      </Panel>
+      <Panel
+        bodyClass="p-5"
+        class="p-0 zt-docs-topic"
+        aria-labelledby="server-operate-title"
+      >
+        <Icon name="tabler:activity" class="zt-docs-topic-icon"/>
+        <h3 id="server-operate-title">Operate and measure</h3>
+        <p>Watch it, back it up, stop it cleanly, and see how fast it is.</p>
+        <ul class="list-none p-0 m-0">
+          <li><a href="/docs/server/operations/#metrics">Metrics and the slow-statement log</a></li>
+          <li><a href="/docs/server/operations/#backups">Backups and drains</a></li>
+          <li><a href="/docs/server/operations/#tuning-a-host-for-latency">Tuning a host for latency</a></li>
+          <li><a href="/docs/server/performance/">Performance and correctness</a></li>
+        </ul>
+      </Panel>
+    </Grid>
+  </section>
+
+  <AlertBox
+    class="zt-guide-callout"
+    tone="accent"
+    title="ZoneTree.Sql or ZoneTree.Sql.Server?"
+    icon="tabler:database"
+  >
+    <p>
+      Use <a href="/docs/sql/">ZoneTree.Sql</a> on its own when one application
+      owns its database. Run ZoneTree.Sql.Server when several processes,
+      services, or machines share databases, when tools need to reach a
+      running database, or when you want users, roles, and administration in
+      SQL. The SQL, the types, and the results are the same either way.
+    </p>
+  </AlertBox>
+</div>

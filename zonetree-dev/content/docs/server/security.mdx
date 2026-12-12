@@ -1,0 +1,149 @@
+---
+title: Security
+description: Secure ZoneTree.Sql.Server. SCRAM-SHA-256 users and per-database roles, TLS, mutual TLS with users bound to client certificates, certificate-only users, logins by operating system user, login backoff, and safe network defaults.
+---
+
+<SectionHeader
+  class="zt-guide-intro"
+  eyebrow="ZONETREE.SQL.SERVER / SECURITY"
+  title="Who connects, and what they may do"
+  titleTag="h1"
+  titleId="server-security-title"
+  subtitle="Users log in with SCRAM-SHA-256 and get a role per database. TLS protects the connection, and client certificates can stand for the user. A server without users or TLS refuses the network unless told otherwise."/>
+
+<Grid columns="1" columnsMd="3" class="gap-3 zt-guide-outcomes">
+  <Panel tone="accent" variant="surface" class="p-0" bodyClass="p-4"
+    ><strong>Passwords never travel</strong>
+    <p>The server stores salted keys only, and proves it holds them before the client trusts it.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>Roles per database</strong>
+    <p>Read, write, or own each database; administrators run the server.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>Certificates</strong>
+    <p>Mutual TLS, users bound to their certificates, and logins by certificate alone.</p></Panel>
+</Grid>
+
+## Users and roles
+
+Users log in with SCRAM-SHA-256 during the connection's handshake. The password never travels,
+the server keeps salted keys only, and the client refuses a server that cannot prove it holds the
+user's credential.
+
+| Role | A session may |
+| --- | --- |
+| `Read` | Query only: the session is read-only |
+| `Write` | Query, and run DML and DDL; no settings of the whole database, no access to the server's files |
+| `Owner` | Everything `Write` may, and change settings of the whole database |
+| Administrator | Own every database, and run the [administration](administration.mdx) |
+
+The memory and parallelism caps the server sets hold for every role. Users and grants are SQL on
+a running server: `CREATE USER`, `GRANT`, `REVOKE`, `ALTER USER`, `DROP USER`.
+
+## TLS
+
+TLS protects TCP endpoints once the server has a certificate: `tls.pfx`, or `tls.certificate`
+and `tls.key`, in ztsqld, or `TlsCertificate` in the library. Unix sockets are protected by their
+file permissions instead.
+
+| Client `Tls` | Behavior |
+| --- | --- |
+| `Auto` (default) | No TLS on loopback and Unix sockets; `VerifyFull` everywhere else |
+| `Disable` | No TLS |
+| `Require` | TLS, without checking the certificate |
+| `VerifyCA` | TLS, with a certificate a trusted authority signed |
+| `VerifyFull` | `VerifyCA`, and the certificate names the host |
+
+`Tls Root Certificate` adds a private authority to the ones the system trusts.
+
+## Mutual TLS
+
+A server can require client certificates on its TLS endpoints:
+
+| Mode | Requires |
+| --- | --- |
+| `VerifyCA` | A client certificate for client authentication, unexpired, signed by the authorities you name. The system's store is not trusted for clients. |
+| `VerifyFull` | `VerifyCA`, and that the certificate names the user: a DNS subject alternative name, or without one the common name, equal to the user's name. |
+
+A user with a password then needs both the certificate and the password. A client without such a
+certificate fails in the TLS handshake, before anything reaches the server; a certificate that
+names another user fails the login. Revocation is not checked: remove the user, or replace the
+authority.
+
+**Certificate-only users** have no password and log in with their certificate alone, only through
+a `VerifyFull` endpoint. Anywhere else, their login fails like a wrong password, so no setting
+lets one be claimed without its certificate.
+
+```sql
+CREATE USER reports WITH CERTIFICATE;
+GRANT READ ON DATABASE shop TO reports;
+```
+
+```text
+Server=db.example.com;Database=shop;User=reports;Tls Client Certificate=reports.pfx
+Server=db.example.com;Database=shop;User=reports;Tls Client Certificate=reports.crt;Tls Client Key=reports.key
+```
+
+## Peer logins
+
+On Linux, a server can let Unix socket clients log in as the user named like their operating
+system user, without a password: the kernel tells the server who connects. A password given is
+checked too. TCP endpoints are not affected. Turn it on with `unixPeerLogins` in ztsqld, or
+`UnixPeerLogins` in the library.
+
+## Login backoff
+
+After a wrong password, further attempts for that user name, known or not, take turns 250 ms
+apart, doubling to 2 s, however many connections try. A right password clears it.
+
+## Safe defaults
+
+A server without users, or without TLS, refuses network addresses other than loopback unless you
+allow it explicitly: `allowPlaintextNetworkAccess` in ztsqld, or `AllowPlaintextNetworkAccess`
+and `AllowUnauthenticatedNetworkAccess` in the library. Client certificate modes require the
+authorities that sign client certificates.
+
+## Configure it
+
+In ztsqld:
+
+```json
+{
+  "listen": ["0.0.0.0:9663"],
+  "tls": {
+    "certificate": "/etc/ztsqld/server.crt",
+    "key": "/etc/ztsqld/server.key",
+    "clientCertificates": "verify-full",
+    "clientCa": "/etc/ztsqld/clients-ca.pem"
+  }
+}
+```
+
+In your own host:
+
+```csharp
+var users = new ZoneTreeSqlUserList();
+users.Set(ZoneTreeSqlServerUser.Create("app", password,
+    new Dictionary<string, ZoneTreeSqlRole> { ["shop"] = ZoneTreeSqlRole.Write }));
+users.Set(ZoneTreeSqlServerUser.CreateForCertificate("reports",
+    new Dictionary<string, ZoneTreeSqlRole> { ["shop"] = ZoneTreeSqlRole.Read }));
+
+options.Users = users;
+options.TlsCertificate = certificate;
+options.TlsClientCertificateMode = ZoneTreeSqlClientCertificateMode.VerifyFull;
+options.TlsClientCertificateRoots.Add(clientAuthority);
+```
+
+<Panel class="p-0 zt-guide-next-panel" bodyClass="p-5">
+  <strong>Manage users and databases</strong>
+  <p>
+    Create databases and users, grant roles, list and end sessions, back up,
+    and shut down, all from SQL.
+  </p>
+  <Flex wrap="true" class="gap-3"
+    ><BtnLink
+      href="/docs/server/administration/"
+      tone="accent"
+      icon="tabler:arrow-right"
+      iconPosition="end"
+      >Administration</BtnLink></Flex>
+</Panel>

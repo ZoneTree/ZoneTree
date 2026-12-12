@@ -1,0 +1,213 @@
+---
+title: The Client
+description: Connect to ZoneTree.Sql.Server with ZoneTree.Sql.Client. Connection strings, sessions and prepared statements, transactions, atomic batches in one round trip, streamed results and large values, cancellation, errors, ADO.NET, and Dapper.
+---
+
+<SectionHeader
+  class="zt-guide-intro"
+  eyebrow="ZONETREE.SQL.SERVER / CLIENT"
+  title="Connect, query, and stream"
+  titleTag="h1"
+  titleId="server-client-title"
+  subtitle="ZoneTree.Sql.Client has two APIs: a native one shaped like ZoneTree.Sql's embedded API, and an ADO.NET provider for Dapper and existing ADO.NET code. Both share one connection per server."/>
+
+<Grid columns="1" columnsMd="3" class="gap-3 zt-guide-outcomes">
+  <Panel tone="accent" variant="surface" class="p-0" bodyClass="p-4"
+    ><strong>Many sessions, one connection</strong>
+    <p>Connections are multiplexed, so the client needs no connection pooler.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>Prepared on the server</strong>
+    <p>A statement's text travels once; later runs send its number and parameters.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>Columnar batches</strong>
+    <p>Rows arrive in batches the client reads in place, and large results stream.</p></Panel>
+</Grid>
+
+```sh
+dotnet add package ZoneTree.Sql.Client
+```
+
+The package targets .NET 10 and .NET 11, and is AOT-compatible and trimmable.
+
+## Connection strings
+
+| Key | Meaning | Default |
+| --- | --- | --- |
+| `Server` | Host name or address; `host:port` sets the port; a path starting with `/` is a Unix socket | `localhost` |
+| `Port` | TCP port | `9663` |
+| `Unix Socket` | Path of the server's Unix socket, instead of TCP | |
+| `Database` | The database sessions open | The server's default |
+| `User`, `Password` | Credentials; the password is used for SCRAM-SHA-256 and never sent | |
+| `Tls` | `Auto`, `Disable`, `Require`, `VerifyCA` or `VerifyFull` | `Auto` |
+| `Tls Root Certificate` | A certificate file (PEM or DER) trusted as a root besides the system's | |
+| `Tls Client Certificate` | The client's certificate and key: a PFX file, or a PEM file | |
+| `Tls Client Key` | The PEM key of a PEM client certificate, when it is in a file of its own | |
+| `Tls Client Certificate Password` | The password of a PFX file or of an encrypted PEM key | |
+| `Application Name` | A name administrators see for the connection's sessions | |
+| `Read Only` | Sessions open read-only | `false` |
+| `Command Timeout` | Seconds each step of a command may take; `0` for no limit | `30` |
+| `Connect Timeout` | Seconds connecting may take, and how long an open waits for a pooled session | `15` |
+| `Fetch Size` | The most bytes of rows a statement's response carries; `0` leaves it to the server | `0` |
+| `Pooling` | Closed connections' sessions return to a pool (ADO.NET) | `true` |
+| `Max Sessions` | The most sessions a connection string's pool holds (ADO.NET) | `100` |
+
+`Tls=Auto` uses no TLS on loopback and Unix sockets, and `VerifyFull` everywhere else; with a
+client certificate it uses TLS on loopback too. A server on the same machine is fastest through
+its Unix socket: `Unix Socket=/var/lib/ztsqld/ztsqld.sock;Database=shop;User=app;Password=...`.
+`ZoneTreeSqlClientOptions` holds the same settings for code that builds them itself.
+
+## Sessions and statements
+
+A client is one connection to a server. Open as many sessions on it as you need: each is an
+independent session on the server, with its own transaction and settings, and runs one statement
+at a time.
+
+```csharp
+using ZoneTree.Sql.Client;
+
+await using var client = await ZoneTreeSqlClient.ConnectAsync(
+    "Server=db.example.com;Database=shop;User=app;Password=...;Tls=VerifyFull");
+await using var session = await client.OpenSessionAsync();          // or OpenSessionAsync("other", readOnly: true)
+
+await session.ExecuteAsync("UPDATE products SET price = price * 1.1 WHERE id = ?1", 7);
+var total = (decimal)await session.ExecuteScalarAsync("SELECT sum(price) FROM products");
+```
+
+`ExecuteAsync` and `ExecuteScalarAsync` cache their statement by its text, so a repeated call
+sends only its number and parameters. For full control, prepare a statement, bind it, and step
+through its rows:
+
+```csharp
+var query = session.Prepare("SELECT id, name, price FROM products WHERE price BETWEEN ?1 AND ?2");
+query.Bind(1, 10m);
+query.Bind(2, 100m);
+while (await query.StepAsync())
+{
+    long id = query.GetInt64(0);
+    ReadOnlySpan<byte> name = query.GetUtf8(1);        // text without making a string
+    decimal price = query.GetDecimal(2);
+}
+await query.ResetAsync();                               // run it again with new bindings
+```
+
+The getters and binders are typed and do not box: `GetInt64`, `GetDouble`, `GetDecimal`,
+`GetBoolean`, `GetString`, `GetUtf8`, `GetBlob`, `GetValue`, `IsNull`, and the `Bind`
+overloads for each .NET type. `GetName`, `GetColumnType`, and `GetDeclaredType` describe the
+columns.
+
+## Transactions
+
+```csharp
+await session.BeginTransactionAsync();
+await session.ExecuteAsync("UPDATE accounts SET balance = balance - ?1 WHERE id = ?2", 25, 1);
+await session.ExecuteAsync("UPDATE accounts SET balance = balance + ?1 WHERE id = ?2", 25, 2);
+await session.CommitAsync();
+```
+
+Transactions are ZoneTree.Sql's: serializable by default, snapshot on request, with many writers
+at once. A transaction that conflicts with another fails at commit with `Busy`, a transient error
+to retry. [ZoneTree.Sql's transactions](../sql/transactions-and-storage.mdx) explains the rules.
+
+## Atomic batches
+
+A batch runs its statements in one round trip. An atomic batch runs them as one transaction, and
+the server retries it when it conflicts with another, with no round trip per attempt: a short
+transaction costs one round trip.
+
+```csharp
+var transfer = session.CreateBatch();
+transfer.Atomic = true;
+transfer.Add("UPDATE accounts SET balance = balance - ?1 WHERE id = ?2", 25, 1);
+transfer.Add("UPDATE accounts SET balance = balance + ?1 WHERE id = ?2", 25, 2);
+long changed = await transfer.ExecuteAsync();          // rows changed; nothing stays if a statement fails
+```
+
+Statements of the same text in a batch share one prepared statement, so a batch of many inserts
+sends little more than the values. `MaxAttempts`, 10 by default, bounds the retries.
+
+## Results and large values
+
+A query's first rows come back with its response; the rest stream at the reader's pace, so a
+large result never sits in memory on either side. `Fetch Size` sets how many bytes of rows each
+response carries.
+
+A TEXT or BLOB value larger than the server's large-value size, 1 MiB by default, is not sent with
+its row. The client reads it from the server only when you ask for it, and only as far as you read
+(an atomic batch sends every value with its row):
+
+```csharp
+long length = query.GetLength(3);
+var buffer = new byte[64 * 1024];
+for (long offset = 0; offset < length; )
+    offset += await query.ReadBytesAsync(3, offset, buffer);
+```
+
+`GetString` and `GetBlob` read a whole value. In ADO.NET, `GetStream` and `GetChars` read
+only the parts you ask for.
+
+## Cancellation and timeouts
+
+Every async method takes a `CancellationToken`. Cancelling it interrupts the statement on the
+server, which undoes it, as an interrupt does embedded. `Command Timeout` limits each step of a
+statement's work, and a batch's `Timeout` its statements'. The session, and its transaction, go
+on after a cancelled or timed-out statement.
+
+## Errors
+
+Errors are `ZoneTreeSqlException`, with ZoneTree.Sql's codes, so the same handler works
+embedded and remote. `IsTransient` marks those worth a retry, such as `Busy` for a conflict. A
+lost connection is `Connection`; a refused login or permission is `Auth` or `Perm`.
+
+## ADO.NET
+
+`ZoneTreeSqlClientConnection`, `ZoneTreeSqlClientCommand`, `ZoneTreeSqlClientDataReader`, and
+the rest behave like ZoneTree.Sql's own ADO.NET provider, with the same parameter styles, values,
+transactions, and errors.
+
+```csharp
+await using var connection = new ZoneTreeSqlClientConnection(
+    "Server=localhost;Database=shop;User=app;Password=...");
+await connection.OpenAsync();
+
+await using var command = connection.CreateCommand();
+command.CommandText = "SELECT name FROM products WHERE price < @max";
+command.Parameters.Add(new ZoneTreeSqlClientParameter("@max", 30m));
+await using var reader = await command.ExecuteReaderAsync();
+while (await reader.ReadAsync())
+    Console.WriteLine(reader.GetString(0));
+```
+
+- **Pooling:** connections with the same connection string share one connection to the server,
+  and a closed connection's session returns to a pool, reset on the server with its next
+  request. `Max Sessions` bounds the pool.
+- **Prepared on the server:** a command created per call, as Dapper creates them, still sends
+  only its statement's number and parameters after the first time.
+- **Batches:** a `DbBatch` runs in one round trip, and with `Atomic` as one transaction that the
+  server retries on conflicts.
+
+## Dapper
+
+```csharp
+using Dapper;
+
+var cheap = await connection.QueryAsync<Product>(
+    "SELECT name AS Name, price AS Price FROM products WHERE price < @max", new { max = 30m });
+
+await connection.ExecuteAsync(
+    "INSERT INTO products (name, price) VALUES (@name, @price)", new { name = "Cable", price = 4.90m });
+```
+
+<Panel class="p-0 zt-guide-next-panel" bodyClass="p-5">
+  <strong>Secure the connection</strong>
+  <p>
+    Users and roles, TLS, client certificates, and logins by operating
+    system user.
+  </p>
+  <Flex wrap="true" class="gap-3"
+    ><BtnLink
+      href="/docs/server/security/"
+      tone="accent"
+      icon="tabler:arrow-right"
+      iconPosition="end"
+      >Security</BtnLink></Flex>
+</Panel>

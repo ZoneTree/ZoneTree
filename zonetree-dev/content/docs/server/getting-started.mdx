@@ -1,0 +1,188 @@
+---
+title: Getting Started with ZoneTree.Sql.Server
+description: Run ztsqld, create a database and a user with the ztsql shell, then connect a C# application with ZoneTree.Sql.Client and read the same data with Dapper.
+nav:
+  title: Getting Started
+---
+
+<SectionHeader
+  class="zt-guide-intro"
+  eyebrow="ZONETREE.SQL.SERVER / GETTING STARTED"
+  title="Your first database server"
+  titleTag="h1"
+  titleId="server-getting-started-title"
+  subtitle="Start ztsqld, set up a database and a user from the ztsql shell, and query them from a C# application. Then read the same rows with Dapper and from the shell."/>
+
+<Grid columns="1" columnsMd="3" class="gap-3 zt-guide-outcomes">
+  <Panel tone="accent" variant="surface" class="p-0" bodyClass="p-4"
+    ><strong>One executable</strong>
+    <p>ztsqld is a native executable that needs no .NET runtime.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>One package</strong>
+    <p>Applications connect with ZoneTree.Sql.Client, a native API and an ADO.NET provider.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>The same SQL</strong>
+    <p>ZoneTree.Sql's SQL, types, and transactions, with the same results.</p></Panel>
+</Grid>
+
+## 1. Install ztsqld
+
+On Linux x64 or Arm64 (glibc 2.39 or later, as on Ubuntu 24.04 or Debian 13), download
+`ztsqld-<version>-linux-x64.tar.gz` or `ztsqld-<version>-linux-arm64.tar.gz` from the
+[releases](https://github.com/ZoneTree/ZoneTree.Sql.Server/releases), then:
+
+```sh
+tar -xzf ztsqld-<version>-linux-x64.tar.gz
+sudo install ztsqld /usr/local/bin/
+```
+
+On other platforms, [build ztsqld from source or as a container image](ztsqld.mdx#install).
+
+## 2. Start a server
+
+`init` creates a data root: the `_system` database of users with its first administrator, a
+database named `main`, and a `ztsqld.json` to edit. It asks for the administrator's password,
+or reads `ZTSQLD_ADMIN_PASSWORD`.
+
+```sh
+ztsqld init --data ./data --admin admin
+ztsqld run --data ./data
+```
+
+The server listens on `127.0.0.1:9663` and on a Unix socket in the data root, and serves until
+Ctrl+C, when it lets running work finish and exits.
+
+## 3. Create a database and a user
+
+From another terminal, install the ztsql shell and connect to `main` as the administrator:
+
+```sh
+dotnet tool install -g ZoneTree.Sql.Cli
+ztsql zt://admin@localhost/main
+```
+
+ztsql asks for the password, or reads `ZTSQL_PASSWORD`. Create a database, then a user who may
+write to it. `.set-user` asks for the new user's password twice:
+
+```sql
+CREATE DATABASE shop;
+.set-user app --role shop=write
+```
+
+The same is SQL too: `CREATE USER app PASSWORD '...'` takes a password verifier that the client
+computes, so the password never reaches the server. [Administration](administration.mdx) shows
+both.
+
+## 4. Connect a C# application
+
+You need the .NET 10 or .NET 11 SDK:
+
+```sh
+dotnet new console -n ServerQuickstart
+cd ServerQuickstart
+dotnet add package ZoneTree.Sql.Client
+```
+
+Paste this complete program into `Program.cs`, with the password you gave `app`:
+
+```csharp
+using ZoneTree.Sql.Client;
+
+await using var client = await ZoneTreeSqlClient.ConnectAsync(
+    "Server=localhost;Database=shop;User=app;Password=app-password");
+await using var session = await client.OpenSessionAsync();
+
+await session.ExecuteAsync("""
+    CREATE TABLE IF NOT EXISTS products (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        price DECIMAL(10, 2) NOT NULL)
+    """);
+
+// An upsert keeps the example repeatable: a second run updates the same rows.
+foreach (var (name, price) in new[] { ("Keyboard", 49.90m), ("Mouse", 19.50m), ("Monitor", 189.00m) })
+{
+    await session.ExecuteAsync("""
+        INSERT INTO products (name, price) VALUES (?1, ?2)
+        ON CONFLICT (name) DO UPDATE SET price = excluded.price
+        """, name, price);
+}
+
+Console.WriteLine($"{await session.ExecuteScalarAsync("SELECT count(*) FROM products")} products");
+
+var query = session.Prepare("SELECT name, price FROM products WHERE price < ?1 ORDER BY price");
+query.Bind(1, 100m);
+while (await query.StepAsync())
+    Console.WriteLine($"{query.GetString(0),-10} {query.GetDecimal(1)}");
+```
+
+```sh
+dotnet run
+```
+
+```text
+3 products
+Mouse      19.50
+Keyboard   49.90
+```
+
+`ExecuteAsync` with the same text sends it once: from then on, only its number and parameters
+travel. On loopback the client connects without TLS; anywhere else it requires TLS by default.
+
+## 5. Read the same data with Dapper
+
+```sh
+dotnet add package Dapper
+```
+
+```csharp
+using Dapper;
+using ZoneTree.Sql.Client;
+
+await using var connection = new ZoneTreeSqlClientConnection(
+    "Server=localhost;Database=shop;User=app;Password=app-password");
+await connection.OpenAsync();
+
+var cheap = await connection.QueryAsync<(string Name, decimal Price)>(
+    "SELECT name, price FROM products WHERE price < @max ORDER BY price", new { max = 100m });
+```
+
+## 6. Look from the shell
+
+```sh
+ztsql zt://app@localhost/shop -c "SELECT name, price FROM products ORDER BY name"
+```
+
+<AlertBox
+  class="zt-guide-callout"
+  tone="info"
+  title="Loopback until you add TLS"
+  icon="tabler:lock"
+>
+  <p>
+    The server refuses to listen on an address other than loopback without TLS,
+    unless you allow it explicitly. Before you open it to the network, give it a
+    certificate: <a href="/docs/server/security/">Security</a> shows how.
+  </p>
+</AlertBox>
+
+## Further reading
+
+Continue with the part you will use next, or [browse the ZoneTree.Sql.Server overview](index.mdx).
+
+<Grid columns="1" columnsMd="2" class="gap-4 zt-guide-next">
+  <DocCard
+    number="NEXT / CLIENT"
+    title="Sessions and statements"
+    summary="Connection strings, prepared statements, transactions in one round trip, large values, cancellation, and errors."
+    href="/docs/server/client/"
+    icon="tabler:plug-connected"
+    label="The client"/>
+  <DocCard
+    number="NEXT / ZTSQLD"
+    title="Run ztsqld in production"
+    summary="The data root, configuration, storage settings, systemd and Docker, and a clean shutdown."
+    href="/docs/server/ztsqld/"
+    icon="tabler:server"
+    label="ztsqld"/>
+</Grid>

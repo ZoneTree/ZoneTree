@@ -67,6 +67,7 @@ A failed statement prints its error, with the position marked, and ztsql goes on
     <div><dt><code>-i, --interactive</code></dt><dd>Start the shell after <code>-c</code> and <code>-f</code>.</dd></div>
     <div><dt><code>-m, --mode MODE</code></dt><dd>Output mode: <code>table</code>, <code>ascii</code>, <code>markdown</code>, <code>csv</code>, <code>tsv</code>, <code>json</code>, <code>jsonl</code>, <code>line</code>, <code>list</code>, or <code>insert</code>. <code>--csv</code>, <code>--json</code>, and the others are shortcuts.</dd></div>
     <div><dt><code>-r, --readonly</code></dt><dd>Open the database read-only.</dd></div>
+<div><dt><code>--server CONNECTION-STRING</code></dt><dd>Open a database on a <a href="/docs/server/">ZoneTree.Sql.Server</a>, as <code>Server=HOST;Database=NAME;User=NAME</code>.</dd></div>
     <div><dt><code>--memory</code></dt><dd>Use an in-memory database.</dd></div>
     <div><dt><code>--sync MODE</code></dt><dd>Commit durability: <code>off</code>, <code>normal</code> (default), or <code>full</code>.</dd></div>
     <div><dt><code>--bail</code></dt><dd>Stop at the first error.</dd></div>
@@ -145,3 +146,22 @@ QUERY PLAN
 ```
 
 [Query execution](query-execution.mdx#plans) explains how to read them.
+
+## Connect to a server
+
+ztsql also opens a database that [ZoneTree.Sql.Server](../server/index.mdx) serves, and runs the
+same SQL and commands on it:
+
+```sh
+ztsql zt://app@db.example.com/shop                        # TCP; asks for the password
+ztsql "zt+unix://app@/var/lib/ztsqld/ztsqld.sock?database=shop"
+ztsql zt://app@localhost/shop -c "SELECT count(*) FROM orders"
+ztsql --server "Server=db.example.com;Database=shop;User=app"
+```
+
+An address takes connection string keys as a query, such as
+`zt://app@db.example.com/shop?tls=VerifyFull&tlsrootcertificate=ca.pem`.
+
+It reads the password from `ZTSQL_PASSWORD` when that is set, and uses TLS to any host but the
+local one. Its commands for databases, users, and sessions, which an administrator may run, are
+in [Administration](../server/administration.mdx#ztsql).
