@@ -47,11 +47,14 @@ Restore those from your private copy before building in a fresh checkout.
 - `content/ui/hero-motion.ts` registers typed styles and keyframes through
   PureStack, with a reduced-motion fallback and no animation JavaScript.
 - `content/ui/components/index.ts` registers components from the same folder:
-  `doc-card.ts`, `stack-technology.ts`, `distributed-foundation.ts`,
-  `sql-spotlight.ts`, `analytics-spotlight.ts`, `full-text-search-spotlight.ts`, and `hero.ts`.
+  `doc-card.ts`, `stack-technology.ts`, `distributed-foundation.ts`, `sql-spotlight.ts`,
+  `server-spotlight.ts`, `analytics-spotlight.ts`, `full-text-search-spotlight.ts`, and `hero.ts`.
 - `content/docs/sql/` documents ZoneTree.Sql: an overview, getting started, the native API,
   ADO.NET and Dapper, SQL and types, transactions and storage, query execution, the ztsql
   shell, and performance.
+- `content/docs/server/` documents ZoneTree.Sql.Server: an overview, getting started, the
+  client, the ztsqld daemon, security, administration, hosting the server in an application,
+  operations, and performance.
 - Short landing-page examples use fenced code blocks directly in
   `content/index.mdx`.
 - `content/docs/concepts/lsm-tree.mdx` explains the storage architecture with

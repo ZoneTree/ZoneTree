@@ -3,6 +3,8 @@
   "icons": {
     "sql/": "iconoir:database-search",
     "sql/index.mdx": "iconoir:database-search",
+    "server/": "iconoir:server-connection",
+    "server/index.mdx": "iconoir:server-connection",
     "index.mdx": "iconoir:home",
     "/docs/getting-started/": "iconoir:rocket",
     "usage/": "iconoir:database-script",
@@ -71,6 +73,16 @@
     "sql/transactions-and-storage.mdx",
     "sql/query-execution.mdx",
     "sql/ztsql.mdx",
-    "sql/performance.mdx"
+    "sql/performance.mdx",
+    "server/",
+    "server/index.mdx",
+    "server/getting-started.mdx",
+    "server/client.mdx",
+    "server/ztsqld.mdx",
+    "server/security.mdx",
+    "server/administration.mdx",
+    "server/hosting.mdx",
+    "server/operations.mdx",
+    "server/performance.mdx"
   ]
 }

@@ -4,14 +4,14 @@ export function defineSqlSpotlight() {
   return defineComponent(html`<aside class="zt-sql" aria-labelledby="zt-sql-title">
   <div class="zt-sql-copy">
     <p class="zt-eyebrow">
-      <Icon name="tabler:sql"/> BUILT ON ZONETREE
+      <Icon name="tabler:database-search"/> BUILT ON ZONETREE
     </p>
     <h2 id="zt-sql-title">The SQL you know.<br/>ZoneTree's speed.</h2>
     <p>
-      <strong>ZoneTree.Sql</strong> is an embedded SQL database for .NET. Write
-      SQLite's SQL with strict types and serializable transactions, through
-      ADO.NET, Dapper, or a native API. ZoneTree stores every table and index,
-      in a directory or a single file.
+      <strong>ZoneTree.Sql</strong> is a relational database that runs inside
+      your .NET application. It speaks the SQL you know from SQLite, on
+      ZoneTree's storage engine: commits append to a log instead of rewriting
+      pages, readers never wait for writers, and queries run on every core.
     </p>
     <div class="zt-sql-links">
       <a class="zt-text-link" href="/docs/sql/"
@@ -26,7 +26,7 @@ export function defineSqlSpotlight() {
   </div>
   <figure class="zt-sql-visual" aria-labelledby="zt-sql-caption">
     <div class="zt-sql-wordmark">
-      <Icon name="tabler:sql"/><strong>ZoneTree<span>.Sql</span></strong>
+      <Icon name="tabler:database-search"/><strong>ZoneTree<span>.Sql</span></strong>
     </div>
     <code class="zt-sql-query"
       ><span><b>SELECT</b> region, sum(total)</span><span><b>FROM</b> orders</span><span><b>GROUP BY</b> region;</span></code>

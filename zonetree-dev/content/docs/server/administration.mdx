@@ -1,0 +1,143 @@
+---
+title: Administration
+description: Administer ZoneTree.Sql.Server with SQL from any client. Create and drop databases, back them up online, manage users, grants, and sessions, shut down, and read live views such as zt_sessions(). The same through the client API and the ztsql shell.
+---
+
+<SectionHeader
+  class="zt-guide-intro"
+  eyebrow="ZONETREE.SQL.SERVER / ADMINISTRATION"
+  title="Run the server with SQL"
+  titleTag="h1"
+  titleId="server-administration-title"
+  subtitle="An administrator manages databases, users, and sessions with SQL, from the native client, ADO.NET, Dapper, or the ztsql shell. The client API and ztsql's commands do the same."/>
+
+<Grid columns="1" columnsMd="3" class="gap-3 zt-guide-outcomes">
+  <Panel tone="accent" variant="surface" class="p-0" bodyClass="p-4"
+    ><strong>Plain SQL</strong>
+    <p>CREATE DATABASE, CREATE USER, GRANT, BACKUP DATABASE, KILL SESSION, and SHUTDOWN.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>Live views</strong>
+    <p>zt_sessions() and its siblings filter, sort, and join like tables.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>Administrators only</strong>
+    <p>Anyone else gets Auth, for the statements and the views alike.</p></Panel>
+</Grid>
+
+## Statements
+
+An administrator runs these from a session on any database. A new ztsqld has a database named
+`main` for this.
+
+```sql
+CREATE DATABASE IF NOT EXISTS shop;                   -- add SINGLE FILE for a database in one file
+DROP DATABASE IF EXISTS archive;
+BACKUP DATABASE shop TO 'nightly' AS SINGLE FILE;     -- online; returns where the backup is
+
+CREATE USER app PASSWORD 'SCRAM-SHA-256$4096:...';    -- add ADMIN for an administrator
+CREATE USER reports WITH CERTIFICATE;                 -- logs in with its client certificate alone
+ALTER USER app PASSWORD 'SCRAM-SHA-256$4096:...';     -- or WITH CERTIFICATE, ADMIN, NOADMIN
+DROP USER IF EXISTS intern;
+
+GRANT WRITE ON DATABASE shop TO app;                  -- READ, WRITE or OWNER; or ON ALL DATABASES
+REVOKE ON DATABASE shop FROM app;
+
+KILL SESSION 42;                                      -- interrupts its statement and rolls back its transaction
+SHUTDOWN WITH TIMEOUT 30;                             -- drains the server; returns the sessions it interrupted
+```
+
+- **Outside transactions.** Nothing can roll these statements back, so they fail inside an
+  explicit transaction or an atomic batch.
+- **Nothing waits for itself.** A session cannot drop its own database, kill itself, or drop the
+  user it is logged in as. `SHUTDOWN` drains every other session, replies, then ends its own.
+- **Exists or not.** `IF EXISTS` and `IF NOT EXISTS` do nothing when they apply. `CREATE USER` of
+  an existing user fails, and `ALTER USER` changes it. `GRANT` needs a database the server serves.
+
+## Passwords and verifiers
+
+`PASSWORD` takes a SCRAM-SHA-256 verifier in PostgreSQL's format,
+`SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>`, never a password: the client
+computes it, so the password never reaches the server, and anything else is refused. Make one
+with `.verifier` in ztsql, or in code:
+
+```csharp
+var verifier = ZoneTreeSqlClientAdmin.CreatePasswordVerifier(password);
+await connection.ExecuteAsync("CREATE USER app PASSWORD @verifier", new { verifier });
+```
+
+`PASSWORD`, `TO`, `KILL SESSION`, and `WITH TIMEOUT` take a parameter in place of the literal, as
+above, and a value of the wrong type is refused before anything is done. The session list and the
+slow-statement log mask a literal `PASSWORD` string.
+
+## Live views
+
+```sql
+SELECT * FROM zt_databases();                         -- name, sessions
+SELECT * FROM zt_users();                             -- name, admin, login ('password' or 'certificate')
+SELECT * FROM zt_grants();                            -- user, database ('*' for all), role
+SELECT id, user, statement, statement_ms FROM zt_sessions() WHERE running ORDER BY statement_ms DESC;
+```
+
+`zt_sessions()` has `id`, `user`, `database`, `application`, `client`, `age_ms`,
+`transaction_ms`, `statement`, `statement_ms`, `cursors`, `in_transaction`, `read_only`, and
+`running`. Durations are INTEGER milliseconds; `transaction_ms` is NULL outside a transaction,
+`statement` and `statement_ms` when the session is idle. Each view is a moment's picture, and
+filters, sorts, and joins like any table.
+
+## The client API
+
+```csharp
+await using var admin = await ZoneTreeSqlClient.ConnectAsync(
+    "Unix Socket=/var/lib/ztsqld/ztsqld.sock;User=admin;Password=...");
+
+await admin.Admin.CreateDatabaseAsync("shop");
+await admin.Admin.SetUserAsync("app", password, isAdmin: false,
+    new Dictionary<string, ZoneTreeSqlClientRole> { ["shop"] = ZoneTreeSqlClientRole.Write });
+await admin.Admin.SetCertificateUserAsync("reports", isAdmin: false,
+    new Dictionary<string, ZoneTreeSqlClientRole> { ["shop"] = ZoneTreeSqlClientRole.Read });
+
+foreach (var s in await admin.Admin.ListSessionsAsync())
+    Console.WriteLine($"{s.Id} {s.User} {s.Database} {s.Statement}");
+
+await admin.Admin.KillSessionAsync(42);
+var location = await admin.Admin.BackupDatabaseAsync("shop");
+await admin.Admin.DrainAsync(TimeSpan.FromSeconds(30));
+```
+
+`ListDatabasesAsync`, `DropDatabaseAsync`, `ListUsersAsync`, and `RemoveUserAsync` complete the
+set. `SetUserAsync` derives the SCRAM credential from the password on the client.
+
+## ztsql
+
+Connected to a server, ztsql runs SQL as it does on a local database, and adds commands for the
+administration:
+
+| Command | Does |
+| --- | --- |
+| `.databases`, `.use [DATABASE]` | List the databases; open a session on one |
+| `.create-database NAME [--single-file]`, `.drop-database NAME` | Make or drop a database |
+| `.users` | List the users, their roles, and who administers |
+| `.set-user NAME [--admin] [--role DB=read\|write\|owner ...]` | Add or change a user; asks for the password twice |
+| `.remove-user NAME` | Remove a user; its sessions end |
+| `.verifier [USER]` | Print the verifier of a password typed twice, for `CREATE USER` and `ALTER USER` |
+| `.sessions`, `.kill ID` | List the sessions and what they run; end one |
+| `.drain [SECONDS]` | Let work finish, then end every session |
+
+It connects with `ztsql zt://user@host/database`,
+`ztsql "zt+unix://user@/path/to/socket?database=name"`, or
+`ztsql --server "<connection string>"`, and reads the password from `ZTSQL_PASSWORD` or asks for
+it. [The ztsql shell](../sql/ztsql.mdx) covers the rest of the shell.
+
+<Panel class="p-0 zt-guide-next-panel" bodyClass="p-5">
+  <strong>Serve your own database</strong>
+  <p>
+    Host the server in your application, with your own user store and your
+    own code behind the administration.
+  </p>
+  <Flex wrap="true" class="gap-3"
+    ><BtnLink
+      href="/docs/server/hosting/"
+      tone="accent"
+      icon="tabler:arrow-right"
+      iconPosition="end"
+      >Host the server</BtnLink></Flex>
+</Panel>

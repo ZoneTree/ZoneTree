@@ -120,6 +120,7 @@ The same limit is `Query Memory Limit` in a connection string, or `QueryMemoryLi
 - **Row cache:** rows and index entries that read-only statements fetch by key stay cached for the next read. `RowCacheSize` sets its slots, 65,536 by default; 0 turns it off.
 - **Block cache:** table scans keep ZoneTree's decompressed blocks until they sit idle for a minute, so a repeated scan skips the decompression. `ScanCacheBudget` caps what one scan may add.
 - **Plan cache:** `PlanCacheCapacity` statements, 4,096 by default.
+- **Kept plans:** a statement keeps its plan and the plan's batches, so it runs again without planning or allocating them. A plan whose batches would take more than `PlanBufferLimit`, 16 MiB by default, such as a join of dozens of tables, is released when its execution ends and planned again next time; 0 keeps every plan.
 
 <Panel class="p-0 zt-guide-next-panel" bodyClass="p-5">
   <strong>See it in numbers</strong>

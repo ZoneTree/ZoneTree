@@ -175,7 +175,9 @@ Every column has one type, shown under its name. `ztsql data/shop` without SQL s
   <p>
     A database belongs to the process that opens it: a lock rejects a second
     process until the first closes it. Inside one process, every open of the
-    same path shares one database.
+    same path shares one database. To reach it from other processes or
+    machines, serve it with
+    <a href="/docs/server/">ZoneTree.Sql.Server</a>.
   </p>
 </AlertBox>
 

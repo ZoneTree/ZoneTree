@@ -1,0 +1,139 @@
+---
+title: Host the Server
+description: Host ZoneTree.Sql.Server in your own .NET application. Serve databases you already have open, with your own functions, set endpoints, limits, and TLS, plug in your own user store and administration, and drain on shutdown.
+nav:
+  title: Host the Server
+---
+
+<SectionHeader
+  class="zt-guide-intro"
+  eyebrow="ZONETREE.SQL.SERVER / HOSTING"
+  title="Serve a database from your application"
+  titleTag="h1"
+  titleId="server-hosting-title"
+  subtitle="The server is a library. An application can serve the databases it already has open, with its own functions and collations, to tools and other processes, and decide where users and databases come from."/>
+
+<Grid columns="1" columnsMd="3" class="gap-3 zt-guide-outcomes">
+  <Panel tone="accent" variant="surface" class="p-0" bodyClass="p-4"
+    ><strong>Your databases</strong>
+    <p>Serve open ZoneTreeSqlDatabase instances, with everything you registered on them.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>Your users</strong>
+    <p>A list in code, or your own store behind one interface.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>Your administration</strong>
+    <p>Decide what CREATE DATABASE, CREATE USER, and BACKUP do.</p></Panel>
+</Grid>
+
+```sh
+dotnet add package ZoneTree.Sql.Server
+```
+
+## Start a server
+
+```csharp
+using System.Net;
+using System.Net.Sockets;
+using ZoneTree.Sql;
+using ZoneTree.Sql.Server;
+
+using var db = ZoneTreeSqlDatabase.Open("data/shop");
+
+var options = new ZoneTreeSqlServerOptions();
+options.EndPoints.Add(new IPEndPoint(IPAddress.Loopback, 9663));
+options.EndPoints.Add(new UnixDomainSocketEndPoint("/run/myapp/db.sock"));
+options.Databases["shop"] = db;
+
+await using var server = await ZoneTreeSqlServer.StartAsync(options);
+```
+
+The server serves the databases in `Databases`, by name without regard to case, and never
+disposes them: the application opened them and keeps using them in process, so embedded and
+remote sessions share them. Add or remove one while the server runs; a session already open on a
+removed one stays open until it closes. A session that names no database opens
+`DefaultDatabase`, or the only one there is.
+
+## Options
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `EndPoints` | | TCP and Unix socket endpoints to listen on |
+| `ListenSockets` | | Sockets already listening, as systemd's socket activation passes them |
+| `Databases`, `DefaultDatabase` | | The databases served, by name; the one a session opens by default |
+| `Users` | None | The users who may log in; none gives every connection full access, on loopback and Unix sockets only |
+| `Administration` | None | What the administration statements and operations do with databases and users |
+| `TlsCertificate`, `TlsClientCertificateMode`, `TlsClientCertificateRoots` | | TLS on TCP endpoints, and client certificates |
+| `UnixPeerLogins` | `false` | Unix socket clients log in as their operating system user (Linux) |
+| `AllowUnauthenticatedNetworkAccess`, `AllowPlaintextNetworkAccess` | `false` | Allow network addresses without users, or without TLS |
+| `MaxConnections` | No limit | Connections at once |
+| `MaxSessionsPerConnection`, `MaxActiveSessionsPerConnection` | `4096`, `256` | Sessions a connection may hold, and run at once |
+| `MaxQueryMemoryLimit`, `MaxDegreeOfParallelism` | No cap | Caps on what a session may ask for, for every role |
+| `DrainTimeout` | 30 s | How long running work may take when the server drains |
+| `SlowStatementThreshold`, `SlowStatementLog` | Off | Report requests that run longer than the threshold |
+| `FirstBatchBytes`, `StreamBatchBytes` | 256 KiB | The rows of a response, and of each streamed batch |
+| `LargeValueBytes` | 1 MiB | Values past it stay on the server until a reader asks for them |
+
+## Users
+
+`Users` takes any `IZoneTreeSqlUserStore`, which finds a user by name. The server asks it at each
+login, so a change applies from the next one; sessions already open keep the role they opened
+with. `ZoneTreeSqlUserList` keeps users in memory:
+
+```csharp
+var users = new ZoneTreeSqlUserList();
+users.Set(ZoneTreeSqlServerUser.Create("admin", adminPassword, roles: null, isAdmin: true));
+users.Set(ZoneTreeSqlServerUser.Create("app", appPassword,
+    new Dictionary<string, ZoneTreeSqlRole> { ["shop"] = ZoneTreeSqlRole.Write }));
+options.Users = users;
+```
+
+`ZoneTreeSqlServerUser.Create` derives the SCRAM credential from a password and keeps only that;
+`FromCredential` takes a credential stored elsewhere, and `CreateForCertificate` a user who logs in
+with a client certificate alone. An administrator is Owner of every database; other users have a
+role per database, or `"*"` for all of them. [Security](security.mdx) covers TLS and certificates.
+
+## Administration
+
+Listing and ending sessions and draining are the server's own. Databases and users are yours: give
+`Administration` an `IZoneTreeSqlServerAdministration`, and the server calls it for
+`CREATE DATABASE`, `DROP DATABASE`, `BACKUP DATABASE`, `CREATE USER`, `GRANT`, and the rest, once
+it has checked that an administrator asked and validated the names. It calls one method at a time;
+without an `Administration`, those statements fail.
+
+| Method | Called for |
+| --- | --- |
+| `CreateDatabaseAsync(name, singleFile, ...)` | `CREATE DATABASE`: returns the new open database, which the server then serves |
+| `DropDatabaseAsync(name, database, ...)` | `DROP DATABASE`, once the server stopped serving it and ended its sessions |
+| `BackupDatabaseAsync(name, database, backup, singleFile, ...)` | `BACKUP DATABASE`: returns where the backup is |
+| `ListUsersAsync`, `SetUserAsync`, `RemoveUserAsync` | The users, for `zt_users()`, `CREATE USER`, `ALTER USER`, `GRANT`, `REVOKE`, and `DROP USER` |
+
+ztsqld's own implementation keeps databases under its data root and users in its `_system`
+database; yours can keep them anywhere.
+
+## Lifecycle
+
+```csharp
+Console.WriteLine(string.Join(", ", server.LocalEndPoints));   // the ports a 0 port chose
+var interrupted = await server.DrainAsync(TimeSpan.FromSeconds(30));
+```
+
+`DrainAsync` closes the listening sockets and opens no more sessions, lets running statements and
+transactions finish within the timeout, rolls back the rest, and returns how many sessions it
+interrupted. `Drained` completes when a drain does, including one an administrator started with
+`SHUTDOWN`, so a host can stop then, as ztsqld does. `DisposeAsync` closes every connection and
+leaves the databases open for the application to dispose.
+
+<Panel class="p-0 zt-guide-next-panel" bodyClass="p-5">
+  <strong>Keep it running well</strong>
+  <p>
+    Metrics, the slow-statement log, backups, drains, and tuning a host for
+    latency.
+  </p>
+  <Flex wrap="true" class="gap-3"
+    ><BtnLink
+      href="/docs/server/operations/"
+      tone="accent"
+      icon="tabler:arrow-right"
+      iconPosition="end"
+      >Operations</BtnLink></Flex>
+</Panel>

@@ -1,0 +1,196 @@
+---
+title: ztsqld, the Daemon
+description: Install and run ztsqld, the ZoneTree.Sql.Server daemon. The data root, configuration from ztsqld.json, environment variables and flags, every ZoneTree storage setting per database, systemd and Docker, and a clean shutdown.
+nav:
+  title: ztsqld
+---
+
+<SectionHeader
+  class="zt-guide-intro"
+  eyebrow="ZONETREE.SQL.SERVER / DAEMON"
+  title="Run ztsqld"
+  titleTag="h1"
+  titleId="server-ztsqld-title"
+  subtitle="ztsqld is one native executable that serves every database of a data root to the users of its _system database. It needs no .NET runtime, reports readiness to systemd, and drains cleanly on SIGTERM."/>
+
+<Grid columns="1" columnsMd="3" class="gap-3 zt-guide-outcomes">
+  <Panel tone="accent" variant="surface" class="p-0" bodyClass="p-4"
+    ><strong>Native</strong>
+    <p>A Native AOT executable for Linux x64 and Arm64, with sample systemd units.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>One data root</strong>
+    <p>Databases, users, backups, and the configuration live in one directory.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>Configurable</strong>
+    <p>A JSON file, environment variables, and flags, every storage setting included.</p></Panel>
+</Grid>
+
+## Install
+
+The [releases](https://github.com/ZoneTree/ZoneTree.Sql.Server/releases) have ztsqld for Linux
+x64 and Arm64 (glibc 2.39 or later, as on Ubuntu 24.04 or Debian 13), with the sample systemd
+units and a checksum file:
+
+```sh
+tar -xzf ztsqld-<version>-linux-x64.tar.gz
+sudo install ztsqld /usr/local/bin/
+```
+
+Elsewhere, build it from source. Native AOT needs `clang` and `zlib1g-dev` on Linux:
+
+```sh
+git clone https://github.com/ZoneTree/ZoneTree.Sql.Server.git
+cd ZoneTree.Sql.Server
+dotnet publish tools/ZoneTree.Sql.Server.Daemon -c Release -r linux-x64 -o out   # out/ztsqld
+```
+
+A [Dockerfile](https://github.com/ZoneTree/ZoneTree.Sql.Server/blob/main/tools/ZoneTree.Sql.Server.Daemon/deploy/Dockerfile)
+builds the same executable onto a minimal image without .NET.
+
+## The data root
+
+```sh
+ztsqld init --data /var/lib/ztsqld --admin admin   # asks for the password, or reads ZTSQLD_ADMIN_PASSWORD
+ztsqld run --data /var/lib/ztsqld                  # reads the ztsqld.json that init wrote
+```
+
+```text
+/var/lib/ztsqld/
+  databases/<name>        a database in a directory
+  databases/<name>.ztdb   a database in one file
+  backups/                backups, which open as databases
+  _system/                users and their roles, readable by the daemon's user only
+  temp/                   spill files of single-file databases
+  ztsqld.json             the configuration
+```
+
+`init` makes a database named `main`, so an administrator can connect and create the rest with
+SQL. ztsqld serves every database under `databases/`: those `CREATE DATABASE` makes appear there,
+and a database copied there is served at the next start. `_system` keeps each user's SCRAM keys,
+never a password.
+
+## Configuration
+
+Settings come from `ztsqld.json`, then `ZTSQLD_*` environment variables, then command-line flags,
+each overriding the one before; `ztsqld --help` lists them all. The file takes comments and
+trailing commas, and refuses unknown keys, so a misspelled setting stops the start instead of
+being ignored.
+
+```json
+{
+  "dataRoot": "/var/lib/ztsqld",
+  "listen": ["0.0.0.0:9663", "unix:/run/ztsqld/ztsqld.sock"],
+  "tls": { "certificate": "/etc/ztsqld/server.crt", "key": "/etc/ztsqld/server.key" },
+  "slowStatementMs": 100,
+  "storage": {
+    "synchronous": "normal",
+    "rowCacheSize": 262144
+  },
+  "databases": {
+    "billing": { "synchronous": "full" }
+  }
+}
+```
+
+| ztsqld.json | Environment | Flag | Default |
+| --- | --- | --- | --- |
+| `dataRoot` | `ZTSQLD_DATA_ROOT` | `--data` | |
+| `listen` | `ZTSQLD_LISTEN` | `--listen` | `127.0.0.1:9663` |
+| `tls.pfx`, `tls.password` | `ZTSQLD_TLS_PFX`, `ZTSQLD_TLS_PASSWORD` | `--tls-pfx`, `--tls-password` | |
+| `tls.certificate`, `tls.key` | `ZTSQLD_TLS_CERTIFICATE`, `ZTSQLD_TLS_KEY` | `--tls-certificate`, `--tls-key` | |
+| `tls.clientCertificates` | `ZTSQLD_TLS_CLIENT_CERTIFICATES` | `--tls-client-certificates` | `none` |
+| `tls.clientCa` | `ZTSQLD_TLS_CLIENT_CA` | `--tls-client-ca` | |
+| `maxConnections` | `ZTSQLD_MAX_CONNECTIONS` | `--max-connections` | `1024` |
+| `maxActiveSessionsPerConnection` | `ZTSQLD_MAX_ACTIVE_SESSIONS_PER_CONNECTION` | `--max-active-sessions-per-connection` | `256` |
+| `maxQueryMemoryLimit` | `ZTSQLD_MAX_QUERY_MEMORY_LIMIT` | `--max-query-memory-limit` | No cap |
+| `maxDegreeOfParallelism` | `ZTSQLD_MAX_DEGREE_OF_PARALLELISM` | `--max-degree-of-parallelism` | No cap |
+| `allowPlaintextNetworkAccess` | `ZTSQLD_ALLOW_PLAINTEXT_NETWORK_ACCESS` | `--allow-plaintext-network-access` | `false` |
+| `unixPeerLogins` | `ZTSQLD_UNIX_PEER_LOGINS` | `--unix-peer-logins` | `false` |
+| `drainTimeoutSeconds` | `ZTSQLD_DRAIN_TIMEOUT` | `--drain-timeout` | `30` |
+| `slowStatementMs` | `ZTSQLD_SLOW_STATEMENT_MS` | `--slow-statement-ms` | Off |
+
+- **Endpoints** are `host:port`, the host an IP address, `localhost`, or `*`, or `unix:/path`. A
+  network address other than loopback needs TLS, or `allowPlaintextNetworkAccess`.
+- **Client certificates** are `none`, `verify-ca`, or `verify-full`, and need `tls.clientCa`, the
+  PEM file of the authorities that sign them. [Security](security.mdx) explains the modes.
+- **Sizes** are bytes, as a number or with a unit: `"64MiB"`.
+
+## Storage settings
+
+`storage` sets ZoneTree.Sql's storage options for every database ztsqld serves, and
+`databases.<name>` overrides them for one database, matched by name without regard to case. A
+setting given by neither keeps ZoneTree.Sql's default. A database takes its settings when it
+opens, so a change applies at the next start. Each `storage` setting also has an environment
+variable and a flag: `rowCacheSize` is `ZTSQLD_STORAGE_ROW_CACHE_SIZE` and
+`--storage-row-cache-size`.
+
+| Setting | Default | What it controls |
+| --- | --- | --- |
+| `synchronous` | `normal` | How commits wait for the disk. `off`: a crash may lose the latest commits. `normal`: commits survive a process crash. `full`: commits survive a power loss. |
+| `autoSyncIntervalMs` | `0` | Periodic syncs of the write-ahead log, bounding what a power loss can take under `normal`; `0` for none |
+| `checkpointIntervalSeconds` | `3600` | How often the records held in memory move to disk, so a database that writes little neither keeps them in memory nor makes a restart replay a long log; `0` turns it off |
+| `writeConcurrency` | `optimistic` | `optimistic`: writers run in parallel and a conflict is a retryable error. `serialized`: one writer at a time. |
+| `busyTimeoutMs` | `5000` | How long a writer waits for another |
+| `mutableSegmentMaxItemCount` | `1000000` | Records held in the in-memory segment before it moves toward disk |
+| `sparseArrayStepSize` | `64` | Every n-th disk record is kept in memory to narrow searches; smaller is faster and uses more memory |
+| `compressDiskSegments` | `true` | Zstd compression of disk segments; off reads faster and uses more disk |
+| `compressionBlockSize` | `4MiB` | The size of a compressed block, 1 MiB to 64 MiB |
+| `keyCacheSize`, `valueCacheSize` | `1024` | Cache slots per disk segment part |
+| `rowCacheSize` | `65536` | Rows and index entries kept for reads by key; `0` turns it off |
+| `scanCacheBudget` | No limit | Bytes a table scan reads through the block cache; `0` caches nothing for scans |
+| `ingestLargeTransactions` | `true` | Large inserts merge straight into disk segments at commit |
+| `outOfRowThreshold` | `4096` | The longest TEXT or BLOB value, in bytes, kept inside its row |
+| `parallelScanThreshold` | `100000` | Records a scan must span before it runs in parallel |
+| `planBufferLimit` | `16MiB` | The most memory a statement's plan keeps in its batches between executions. A larger plan, such as a join of dozens of tables, is released after it runs and planned again next time. `0` keeps every plan. |
+
+A database in one file also takes `singleFile` settings for its container, such as
+`"singleFile": { "journalSize": "4MiB" }` (`ZTSQLD_STORAGE_SINGLE_FILE_JOURNAL_SIZE`):
+
+| Setting | Default | What it controls |
+| --- | --- | --- |
+| `maximumExtentSize` | `4MiB` | The largest extent a file gets at once; a multiple of 4096 |
+| `journalSize` | `1MiB` | The journal of a new container; a multiple of 4096 from 64 KiB to 1 GiB |
+| `rangeSyncLimit` | `1MiB` | The most unsynced data of one file a sync writes back on its own |
+| `wholeSyncThreshold` | `256KiB` | Below this much unsynced data elsewhere, a sync covers the whole container; negative for never |
+| `truncateThreshold` | `16MiB` | The free tail at which the file is truncated |
+| `maximumPreallocation` | `256MiB` | The most space allocated ahead of use; a multiple of 4096, `0` for none |
+| `punchThreshold` | `0` | Freed extents at least this large are punched out of the file; `0` for never |
+
+Every value is checked at the start, and every problem is listed at once.
+
+## systemd and Docker
+
+The release archives include `ztsqld.service` and `ztsqld.socket`; the
+[deploy folder](https://github.com/ZoneTree/ZoneTree.Sql.Server/tree/main/tools/ZoneTree.Sql.Server.Daemon/deploy)
+has them with the Dockerfile. Under systemd, ztsqld reports readiness and accepts socket-activated
+sockets. In a container, run `init` once on a volume, then serve it:
+
+```sh
+docker volume create ztsqld
+docker run --rm -it -v ztsqld:/data ztsqld init --admin admin
+docker run -d --name ztsqld -v ztsqld:/data -p 9663:9663 \
+  -e ZTSQLD_LISTEN=0.0.0.0:9663 -e ZTSQLD_TLS_PFX=/data/server.pfx -e ZTSQLD_TLS_PASSWORD=... ztsqld
+```
+
+## Shutdown
+
+`SIGTERM`, `SIGINT`, the SQL statement `SHUTDOWN`, or an administrator's drain stops ztsqld
+gracefully: it takes no new connections or sessions, lets running statements and transactions
+finish within the drain timeout, rolls back the rest, checkpoints and closes the databases, and
+exits with 0. Give a service manager more than the drain timeout to wait, as with
+`docker stop -t 60`.
+
+<Panel class="p-0 zt-guide-next-panel" bodyClass="p-5">
+  <strong>Open it to the network</strong>
+  <p>
+    Give the server a certificate, decide who may log in, and bind users to
+    client certificates.
+  </p>
+  <Flex wrap="true" class="gap-3"
+    ><BtnLink
+      href="/docs/server/security/"
+      tone="accent"
+      icon="tabler:arrow-right"
+      iconPosition="end"
+      >Security</BtnLink></Flex>
+</Panel>

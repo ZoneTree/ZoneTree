@@ -1,0 +1,94 @@
+---
+title: ZoneTree.Sql.Server Performance
+description: Latency and throughput of ZoneTree.Sql.Server over Unix sockets and TCP, measured with Native AOT on .NET 11, what the server adds to a network round trip, and how its results are checked against the embedded engine.
+nav:
+  title: Performance
+---
+
+<SectionHeader
+  class="zt-guide-intro"
+  eyebrow="ZONETREE.SQL.SERVER / PERFORMANCE"
+  title="Microseconds over the wire"
+  titleTag="h1"
+  titleId="server-performance-title"
+  subtitle="Server and client run as separate processes on one machine, so each number includes a real round trip through the transport, the protocol, and the engine."/>
+
+<Grid columns="1" columnsMd="3" class="gap-3 zt-guide-outcomes">
+  <Panel tone="accent" variant="surface" class="p-0" bodyClass="p-4"
+    ><strong>10.8 µs</strong>
+    <p>A point query at the median, over a Unix socket.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>174,000 tx/s</strong>
+    <p>Two-update transfers as atomic batches, from 16 threads over TCP.</p></Panel>
+  <Panel class="p-0" bodyClass="p-4"
+    ><strong>12M rows/s</strong>
+    <p>A table scan streamed to one client.</p></Panel>
+</Grid>
+
+## How it was measured
+
+- **Machine:** Intel Core Ultra 7 265KF (20 cores), Linux, .NET 11, Native AOT, Release builds.
+- **Processes:** a server process with the data and a client process that drives it, on one
+  machine, over a Unix socket or loopback TCP. The single-thread runs are pinned to performance
+  cores.
+- **Runs:** 100,000 rows, 5 seconds measured after 2 of warm-up, latency from a log-linear
+  histogram within about 6%.
+
+[perf.md](https://github.com/ZoneTree/ZoneTree.Sql.Server/blob/main/docs/perf.md) has every
+workload, the full tables, and the commands that rerun them with `ztsql-bench`.
+
+## Results
+
+| Workload | Result | Setup |
+| --- | --- | --- |
+| Point query by key | 76,000 queries/s; 10.8 µs median | 1 client thread, Unix socket |
+| Range query, 50 rows | 28,000 queries/s; 30.7 µs median | 1 client thread, Unix socket |
+| Table scan | 12 million rows/s | 1 client thread, Unix socket |
+| Point query by key | 75,000 queries/s; p99 17 µs | 1 client thread, TCP with inline completions |
+| Point query by key | 276,000 queries/s | 16 client threads, TCP |
+| Transfer: an atomic batch of two updates | 174,000 transactions/s | 16 client threads, TCP |
+
+## What the server adds
+
+The floor is PureGate.Socket echoing a point query's request and response sizes through the same
+transport. Over a Unix socket, a point query through the server takes about 3.5 µs more than that
+echo at the median, and its p99 is the echo's. Of that, the server's own path, from request to
+staged response, costs about 300 ns.
+
+- **Results are columnar.** The server copies the columns of the engine's batches into the
+  response, about 8 ns per row, and the client reads them in place. The server's path allocates
+  nothing for a result's rows, whether it sends them in the response or streams them.
+- **Prepared once.** After the first execution a statement travels as its number and its
+  parameters, and the server runs the plan it kept.
+- **Writes scale with clients.** At 16 threads, inserts, updates, and transfers reach 0.41 to
+  0.65 of the embedded engine's throughput. Bulk loads of 1,000 rows a batch match it at 4
+  threads.
+
+## Correctness
+
+- **SQL result parity.** SQLite's sqllogictest corpus, 5.9 million records, gives byte-identical
+  results through the server and directly through ZoneTree.Sql, also with every value stored out
+  of row and every result streamed a row at a time. This checks the server against the engine,
+  not SQLite compatibility.
+- **Transactions and crashes.** Chaos tests cut connections and kill sessions during money
+  transfers; crash tests kill ztsqld with `SIGKILL` mid-commit. Every acknowledged transfer is
+  present exactly once after recovery.
+- **Protocol robustness.** A fuzzer has sent more than 200 million malformed and valid frames, to
+  the request handler and over sockets.
+
+[testing.md](https://github.com/ZoneTree/ZoneTree.Sql.Server/blob/main/docs/testing.md) has the
+tools, their options, and their results.
+
+<Panel class="p-0 zt-guide-next-panel" bodyClass="p-5">
+  <strong>Try it on your machine</strong>
+  <p>
+    Install ztsqld, create a database, and query it from .NET in a few minutes.
+  </p>
+  <Flex wrap="true" class="gap-3"
+    ><BtnLink
+      href="/docs/server/getting-started/"
+      tone="accent"
+      icon="tabler:arrow-right"
+      iconPosition="end"
+      >Get started</BtnLink></Flex>
+</Panel>

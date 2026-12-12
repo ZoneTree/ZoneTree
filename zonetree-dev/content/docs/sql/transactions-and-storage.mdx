@@ -129,9 +129,11 @@ A database belongs to the process that opens it: a lock rejects a second process
 
 ZoneTree writes commits to its log and memory segments, and merges segments to disk in the background. You rarely need to step in:
 
-- **`db.Checkpoint()`** moves the memory segments to disk and waits for their merges.
+- **A periodic checkpoint** moves the records held in memory to disk every 60 minutes, so a database that writes little does not keep them in memory, or leave a long log to replay at open. `CheckpointInterval` changes it; zero turns it off.
+- **`db.Checkpoint()`** moves the memory segments to disk and waits for their merges. `PRAGMA wal_checkpoint` starts the same and returns at once, and `PRAGMA wal_checkpoint(FULL)` waits.
 - **`VACUUM`** also merges the disk segments into one. Without it, they merge size-tiered in the background.
 - **`VACUUM INTO 'backups/app-2026-12-11'`** writes a compacted copy of the database, from one snapshot, to a new directory, while the database stays in use.
+- **`await db.BackupAsync("backups/app-2026-12-11")`** copies the database at one commit while sessions read and write. It copies the disk segments as files instead of rewriting rows, and takes `singleFile` for a one-file copy.
 - **`ztsql data/app -c .dump > app.sql`** writes the database as SQL.
 
 ## Large values
