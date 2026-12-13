@@ -1,6 +1,6 @@
 ---
 title: ztsqld, the Daemon
-description: Install and run ztsqld, the ZoneTree.Sql.Server daemon. The data root, configuration from ztsqld.json, environment variables and flags, every ZoneTree storage setting per database, systemd and Docker, and a clean shutdown.
+description: Install and run ztsqld, the ZoneTree.Sql.Server daemon. Set it up as a systemd service with its installer, upgrade and remove it, or run it in the foreground. The data root, configuration from ztsqld.json, every storage setting per database, Docker, and a clean shutdown.
 nav:
   title: ztsqld
 ---
@@ -11,12 +11,12 @@ nav:
   title="Run ztsqld"
   titleTag="h1"
   titleId="server-ztsqld-title"
-  subtitle="ztsqld is one native executable that serves every database of a data root to the users of its _system database. It needs no .NET runtime, reports readiness to systemd, and drains cleanly on SIGTERM."/>
+  subtitle="ztsqld is one native executable that serves every database of a data root to the users of its _system database. It needs no .NET runtime, installs itself as a systemd service, and drains cleanly on SIGTERM."/>
 
 <Grid columns="1" columnsMd="3" class="gap-3 zt-guide-outcomes">
   <Panel tone="accent" variant="surface" class="p-0" bodyClass="p-4"
     ><strong>Native</strong>
-    <p>A Native AOT executable for Linux x64 and Arm64, with sample systemd units.</p></Panel>
+    <p>A Native AOT executable for Linux x64 and Arm64, with its own systemd installer.</p></Panel>
   <Panel class="p-0" bodyClass="p-4"
     ><strong>One data root</strong>
     <p>Databases, users, backups, and the configuration live in one directory.</p></Panel>
@@ -28,13 +28,25 @@ nav:
 ## Install
 
 The [releases](https://github.com/ZoneTree/ZoneTree.Sql.Server/releases) have ztsqld for Linux
-x64 and Arm64 (glibc 2.39 or later, as on Ubuntu 24.04 or Debian 13), with the sample systemd
-units and a checksum file:
+x64 and Arm64 (glibc 2.39 or later, as on Ubuntu 24.04 or Debian 13), with sample systemd units
+and a checksum file. Download a release and check it, with `linux-arm64` for Arm64:
 
 ```sh
-tar -xzf ztsqld-<version>-linux-x64.tar.gz
-sudo install ztsqld /usr/local/bin/
+export ZTSQLD_VERSION=1.0.2
+ZTSQLD_PLATFORM=linux-x64
+release="https://github.com/ZoneTree/ZoneTree.Sql.Server/releases/download/v${ZTSQLD_VERSION}"
+archive="ztsqld-${ZTSQLD_VERSION}-${ZTSQLD_PLATFORM}.tar.gz"
+checksums="ztsqld-${ZTSQLD_VERSION}-SHA256SUMS.txt"
+
+wget -O "$archive" "$release/$archive" &&
+  wget -O "$checksums" "$release/$checksums" &&
+  sha256sum --check --ignore-missing "$checksums" &&
+  tar -xzf "$archive"
 ```
+
+On a host with systemd, [install it as a service](#install-the-service). To put the executable
+alone on the path, use `sudo install ztsqld /usr/local/bin/`. `./ztsqld --help` lists the
+commands, and `./ztsqld <command> --help` gives each one's options and examples.
 
 Elsewhere, build it from source. Native AOT needs `clang` and `zlib1g-dev` on Linux:
 
@@ -47,11 +59,89 @@ dotnet publish tools/ZoneTree.Sql.Server.Daemon -c Release -r linux-x64 -o out  
 A [Dockerfile](https://github.com/ZoneTree/ZoneTree.Sql.Server/blob/main/tools/ZoneTree.Sql.Server.Daemon/deploy/Dockerfile)
 builds the same executable onto a minimal image without .NET.
 
-## The data root
+## Install the service
 
 ```sh
-ztsqld init --data /var/lib/ztsqld --admin admin   # asks for the password, or reads ZTSQLD_ADMIN_PASSWORD
-ztsqld run --data /var/lib/ztsqld                  # reads the ztsqld.json that init wrote
+sudo ./ztsqld install            # the wizard
+./ztsqld install --dry-run       # the same questions and plan, without root or a password
+```
+
+The wizard asks for what its flags do not give, shows the plan, and changes nothing until you
+confirm it. On a new host it:
+
+- copies ztsqld to `/usr/local/bin`;
+- creates the `ztsqld` system account, which cannot log in;
+- creates `/var/lib/ztsqld` with mode 0750 and runs `init` there as that account, making `main`,
+  the first administrator, and `ztsqld.json`;
+- writes `ztsqld.service`, hardened so that ztsqld writes nothing but its data directory, then
+  starts the server, waits until it reports ready, and enables it at boot.
+
+If a step fails, the installer removes the unit and the executable it added and keeps the account
+and the data, so you can run it again. When the server listens on a network address, the wizard
+asks for the TLS certificate and key: PEM files the service account can read. A Unix socket goes
+in the data directory.
+
+For unattended setup, give the answers as flags and the password in a protected file:
+
+```sh
+sudo ./ztsqld install --non-interactive --admin-password-file /run/secrets/ztsqld_password \
+  --listen 0.0.0.0:9663 --tls-certificate /etc/ztsqld/server.crt --tls-key /etc/ztsqld/server.key
+```
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--bin-dir` | `/usr/local/bin` | Where the executable goes: a root-owned directory that no group or other user can write |
+| `--data` | `/var/lib/ztsqld` | The data directory, an absolute path |
+| `--service-user` | `ztsqld` | The account the service runs as, created when it does not exist |
+| `--admin` | `admin` | The first administrator of a new data directory |
+| `--admin-password-file` | | A file with the administrator's password on one line; it comes before `ZTSQLD_ADMIN_PASSWORD` |
+| `--listen`, `--tls-certificate`, `--tls-key` | `127.0.0.1:9663` | The endpoints of a new data directory, repeatable, and the PEM files a network address needs |
+| `--no-start`, `--no-enable` | | Do not start the server now; do not enable it at boot |
+| `--grant-data-access`, `--take-system-ownership` | | Allow the changes existing data may need, below |
+| `--non-interactive` | | Use the flags and defaults without asking; required when input or output is redirected |
+| `--dry-run` | | Show the plan and change nothing |
+
+**Existing data.** Point `--data` at an initialized data root to keep its users, databases, and
+configuration; the administrator and listener flags are refused then, and a non-empty directory
+without `_system` is refused too. When the service account cannot use the data, the installer
+shows what it would change and asks first, or, unattended, needs the flag that allows it:
+
+- `--grant-data-access` changes the directory's group to the account's primary group and gives
+  that group rwx. The owner, the parent directories, and the contents stay as they are.
+- `--take-system-ownership` hands `_system` and everything in it to the account, with mode 0700.
+  Application databases are checked, never changed.
+
+An executable already in `/usr/local/bin` installs from there: run `sudo ztsqld install`.
+
+## Manage the service
+
+```sh
+ztsqld status                # state, startup setting, process, addresses; exits 0 when running
+ztsqld logs --follow         # the service's journal; without --follow, its last 50 entries
+sudo ztsqld restart          # or start, or stop
+sudo ./ztsqld upgrade        # from the new release's directory
+sudo ztsqld uninstall        # keeps the data, the configuration, and the account
+```
+
+- **Upgrade.** Back up the data first, then run `upgrade` with the new release's executable. It
+  drains and stops a running server, replaces the executable, and starts the new one, waiting until
+  it reports ready. If it does not start, the previous executable goes back and starts again. A
+  stopped service stays stopped, and the data and the unit stay as they are.
+- **Uninstall.** `uninstall` stops and disables the service and removes its unit and executable.
+  `uninstall --purge` also erases the data directory, backups included, after you type its path.
+  It refuses mount points, directories that contain them, and data the service account cannot
+  delete, and checks all of that before the service stops.
+- **Only its own unit.** The installer manages the `ztsqld.service` it wrote. It refuses a unit
+  written or edited by hand, and a host where `ztsqld.socket` is in use: for socket activation,
+  use [the sample units](#systemd-and-docker).
+
+## The data root
+
+In the foreground, in a directory you own:
+
+```sh
+./ztsqld init --data ./data --admin admin   # asks for the password, or reads ZTSQLD_ADMIN_PASSWORD
+./ztsqld run --data ./data                  # reads the ztsqld.json that init wrote
 ```
 
 ```text
@@ -65,21 +155,32 @@ ztsqld run --data /var/lib/ztsqld                  # reads the ztsqld.json that 
 ```
 
 `init` makes a database named `main`, so an administrator can connect and create the rest with
-SQL. ztsqld serves every database under `databases/`: those `CREATE DATABASE` makes appear there,
-and a database copied there is served at the next start. `_system` keeps each user's SCRAM keys,
-never a password.
+SQL. It also takes `--listen`, repeatable, and `--tls-certificate` and `--tls-key` for the
+configuration it writes, and stores every path absolute, so `run` finds them from any directory.
+ztsqld serves every database under `databases/`: those `CREATE DATABASE` makes appear there, and a
+database copied there is served at the next start. `_system` keeps each user's SCRAM keys, never
+a password.
+
+In a terminal, `run` shows its addresses and databases and stops on Ctrl+C. Under a service
+manager, or with its output redirected, it writes one log line per event.
 
 ## Configuration
 
 Settings come from `ztsqld.json`, then `ZTSQLD_*` environment variables, then command-line flags,
-each overriding the one before; `ztsqld --help` lists them all. The file takes comments and
+each overriding the one before; `ztsqld run --help` lists them all. The file takes comments and
 trailing commas, and refuses unknown keys, so a misspelled setting stops the start instead of
 being ignored.
 
+The files `init` and `install` write link the
+[JSON Schema](https://github.com/ZoneTree/ZoneTree.Sql.Server/blob/main/schemas/ztsqld.schema.json),
+so an editor completes and checks the settings; add the `$schema` line to a file of your own.
+ztsqld ignores it and never downloads it.
+
 ```json
 {
+  "$schema": "https://raw.githubusercontent.com/ZoneTree/ZoneTree.Sql.Server/main/schemas/ztsqld.schema.json",
   "dataRoot": "/var/lib/ztsqld",
-  "listen": ["0.0.0.0:9663", "unix:/run/ztsqld/ztsqld.sock"],
+  "listen": ["0.0.0.0:9663", "unix:/var/lib/ztsqld/ztsqld.sock"],
   "tls": { "certificate": "/etc/ztsqld/server.crt", "key": "/etc/ztsqld/server.key" },
   "slowStatementMs": 100,
   "storage": {
@@ -160,10 +261,12 @@ Every value is checked at the start, and every problem is listed at once.
 
 ## systemd and Docker
 
-The release archives include `ztsqld.service` and `ztsqld.socket`; the
+Under systemd, ztsqld reports readiness, with its addresses as its status, and accepts
+socket-activated sockets. `ztsqld install` writes and manages the service unit. For socket
+activation, set up the sample `ztsqld.service` and `ztsqld.socket` by hand: the release archives
+include them, and the
 [deploy folder](https://github.com/ZoneTree/ZoneTree.Sql.Server/tree/main/tools/ZoneTree.Sql.Server.Daemon/deploy)
-has them with the Dockerfile. Under systemd, ztsqld reports readiness and accepts socket-activated
-sockets. In a container, run `init` once on a volume, then serve it:
+has them with the Dockerfile. In a container, run `init` once on a volume, then serve it:
 
 ```sh
 docker volume create ztsqld
@@ -174,8 +277,8 @@ docker run -d --name ztsqld -v ztsqld:/data -p 9663:9663 \
 
 ## Shutdown
 
-`SIGTERM`, `SIGINT`, the SQL statement `SHUTDOWN`, or an administrator's drain stops ztsqld
-gracefully: it takes no new connections or sessions, lets running statements and transactions
+`SIGTERM`, `SIGINT`, `sudo ztsqld stop`, the SQL statement `SHUTDOWN`, or an administrator's drain
+stops ztsqld gracefully: it takes no new connections or sessions, lets running statements and transactions
 finish within the drain timeout, rolls back the rest, checkpoints and closes the databases, and
 exits with 0. Give a service manager more than the drain timeout to wait, as with
 `docker stop -t 60`.

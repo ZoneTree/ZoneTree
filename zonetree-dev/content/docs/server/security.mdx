@@ -43,7 +43,8 @@ a running server: `CREATE USER`, `GRANT`, `REVOKE`, `ALTER USER`, `DROP USER`.
 
 TLS protects TCP endpoints once the server has a certificate: `tls.pfx`, or `tls.certificate`
 and `tls.key`, in ztsqld, or `TlsCertificate` in the library. Unix sockets are protected by their
-file permissions instead.
+file permissions instead. `ztsqld install` asks for the PEM files when the server listens on a
+network address, and checks that the service account can read them.
 
 | Client `Tls` | Behavior |
 | --- | --- |
