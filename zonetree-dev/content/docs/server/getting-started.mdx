@@ -27,30 +27,46 @@ nav:
 
 ## 1. Install ztsqld
 
-On Linux x64 or Arm64 (glibc 2.39 or later, as on Ubuntu 24.04 or Debian 13), download
-`ztsqld-<version>-linux-x64.tar.gz` or `ztsqld-<version>-linux-arm64.tar.gz` from the
-[releases](https://github.com/ZoneTree/ZoneTree.Sql.Server/releases), then:
+On Linux x64 or Arm64 (glibc 2.39 or later, as on Ubuntu 24.04 or Debian 13), download a
+release from the [releases](https://github.com/ZoneTree/ZoneTree.Sql.Server/releases) and check
+it, with `linux-arm64` for Arm64:
 
 ```sh
-tar -xzf ztsqld-<version>-linux-x64.tar.gz
-sudo install ztsqld /usr/local/bin/
+export ZTSQLD_VERSION=1.0.2
+ZTSQLD_PLATFORM=linux-x64
+release="https://github.com/ZoneTree/ZoneTree.Sql.Server/releases/download/v${ZTSQLD_VERSION}"
+archive="ztsqld-${ZTSQLD_VERSION}-${ZTSQLD_PLATFORM}.tar.gz"
+checksums="ztsqld-${ZTSQLD_VERSION}-SHA256SUMS.txt"
+
+wget -O "$archive" "$release/$archive" &&
+  wget -O "$checksums" "$release/$checksums" &&
+  sha256sum --check --ignore-missing "$checksums" &&
+  tar -xzf "$archive"
 ```
 
 On other platforms, [build ztsqld from source or as a container image](ztsqld.mdx#install).
 
 ## 2. Start a server
 
-`init` creates a data root: the `_system` database of users with its first administrator, a
-database named `main`, and a `ztsqld.json` to edit. It asks for the administrator's password,
-or reads `ZTSQLD_ADMIN_PASSWORD`.
+On a host with systemd, install it as a service. The wizard asks a few questions with defaults,
+including the first administrator's password, shows its plan, then creates a `ztsqld` account and
+`/var/lib/ztsqld` with a database named `main`, and starts the server:
 
 ```sh
-ztsqld init --data ./data --admin admin
-ztsqld run --data ./data
+sudo ./ztsqld install
 ```
 
-The server listens on `127.0.0.1:9663` and on a Unix socket in the data root, and serves until
+Or run it in the foreground, in a directory you own. `init` creates a data root: the `_system`
+database of users with its first administrator, `main`, and a `ztsqld.json` to edit. It asks for
+the administrator's password, or reads `ZTSQLD_ADMIN_PASSWORD`. The server then serves until
 Ctrl+C, when it lets running work finish and exits.
+
+```sh
+./ztsqld init --data ./data --admin admin
+./ztsqld run --data ./data
+```
+
+Either way, the server listens on `127.0.0.1:9663` and on a Unix socket in the data root.
 
 ## 3. Create a database and a user
 
@@ -181,7 +197,7 @@ Continue with the part you will use next, or [browse the ZoneTree.Sql.Server ove
   <DocCard
     number="NEXT / ZTSQLD"
     title="Run ztsqld in production"
-    summary="The data root, configuration, storage settings, systemd and Docker, and a clean shutdown."
+    summary="The systemd installer, upgrades, the data root, configuration, storage settings, Docker, and a clean shutdown."
     href="/docs/server/ztsqld/"
     icon="tabler:server"
     label="ztsqld"/>

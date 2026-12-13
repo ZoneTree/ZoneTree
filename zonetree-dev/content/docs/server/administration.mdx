@@ -14,7 +14,7 @@ description: Administer ZoneTree.Sql.Server with SQL from any client. Create and
 <Grid columns="1" columnsMd="3" class="gap-3 zt-guide-outcomes">
   <Panel tone="accent" variant="surface" class="p-0" bodyClass="p-4"
     ><strong>Plain SQL</strong>
-    <p>CREATE DATABASE, CREATE USER, GRANT, BACKUP DATABASE, KILL SESSION, and SHUTDOWN.</p></Panel>
+    <p>CREATE DATABASE, CREATE USER, GRANT, BACKUP DATABASE, KILL, and SHUTDOWN.</p></Panel>
   <Panel class="p-0" bodyClass="p-4"
     ><strong>Live views</strong>
     <p>zt_sessions() and its siblings filter, sort, and join like tables.</p></Panel>
@@ -41,7 +41,7 @@ DROP USER IF EXISTS intern;
 GRANT WRITE ON DATABASE shop TO app;                  -- READ, WRITE or OWNER; or ON ALL DATABASES
 REVOKE ON DATABASE shop FROM app;
 
-KILL SESSION 42;                                      -- interrupts its statement and rolls back its transaction
+KILL 42;                                              -- or KILL SESSION 42; interrupts its statement, rolls back its transaction
 SHUTDOWN WITH TIMEOUT 30;                             -- drains the server; returns the sessions it interrupted
 ```
 
@@ -64,7 +64,7 @@ var verifier = ZoneTreeSqlClientAdmin.CreatePasswordVerifier(password);
 await connection.ExecuteAsync("CREATE USER app PASSWORD @verifier", new { verifier });
 ```
 
-`PASSWORD`, `TO`, `KILL SESSION`, and `WITH TIMEOUT` take a parameter in place of the literal, as
+`PASSWORD`, `TO`, `KILL`, and `WITH TIMEOUT` take a parameter in place of the literal, as
 above, and a value of the wrong type is refused before anything is done. The session list and the
 slow-statement log mask a literal `PASSWORD` string.
 

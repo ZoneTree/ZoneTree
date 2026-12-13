@@ -50,7 +50,8 @@ dotnet-counters monitor --name MyApp --counters ZoneTree.Sql.Server,PureGate.Soc
 ```
 
 ztsqld is a Native AOT executable without EventPipe, so collectors cannot attach to it. It
-reports through its log, the slow-statement log, and `zt_sessions()`.
+reports through its log, the slow-statement log, and `zt_sessions()`. As a service, its log is in
+the journal: `ztsqld logs --follow`.
 
 ## The slow-statement log
 
@@ -104,11 +105,13 @@ every plan. [Storage settings](ztsqld.mdx#storage-settings) lists the rest.
 
 ## Drains and restarts
 
-`SIGTERM`, `SHUTDOWN`, or an administrator's drain stops ztsqld gracefully: it accepts no new
+`SIGTERM`, `sudo ztsqld stop` or `restart`, `SHUTDOWN`, or an administrator's drain stops ztsqld
+gracefully: it accepts no new
 connections or sessions, lets running statements and transactions finish within the drain
 timeout, rolls back the rest, checkpoints and closes the databases, and exits with 0. A client's
 next request fails with the reason that the server is shutting down, and the client connects
-again once the server is back.
+again once the server is back. `sudo ./ztsqld upgrade` drains the same way before it replaces the
+executable; [Manage the service](ztsqld.mdx#manage-the-service) has the steps.
 
 ## Tuning a host for latency
 
