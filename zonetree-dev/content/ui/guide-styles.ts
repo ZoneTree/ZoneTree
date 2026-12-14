@@ -10,6 +10,7 @@ export function registerGuideStyles() {
   themes.forEach((theme) => {
     const context = { root: styleBuilder.get(theme), colors: zoneTreeColors[theme] }
     registerGuideTypography(context)
+    registerPerformanceCharts(context)
     registerGuideExamples(context)
     registerGuideReference(context)
     registerGuideNavigation(context)
@@ -43,6 +44,22 @@ function registerGuideTypography({ root, colors }: GuideStyleContext) {
   root.select('.doc-content:has(.zt-guide-intro) td code').fontSize('12px').overflowWrap('anywhere').whiteSpace('normal')
   root.media('(max-width: 600px)').select('.zt-guide-intro > .text-tagline').fontSize('16px')
   root.media('(max-width: 600px)').select('.doc-content:has(.zt-guide-intro) > h2').fontSize('22px')
+}
+
+function registerPerformanceCharts({ root, colors }: GuideStyleContext) {
+  const page = '.doc-content:has([data-sql-chart])'
+  root.select('a[data-sql-chart]').marginBlock('24px').cursor('zoom-in')
+    .border('0').background('transparent').borderRadius('0').textDecoration('none')
+  root.select('a[data-sql-chart]:hover').boxShadow('none')
+  root.select('a[data-sql-chart] img').borderRadius('12px')
+  root.select('a[data-sql-chart] > span').display('flex').alignItems('center').justifyContent('flex-end')
+    .gap('6px').marginTop('8px').color(colors.accentInk).fontSize('13px').fontWeight('600')
+  root.select(`${page} :is(th, td):not(:first-child)`).textAlign('right').set('font-variant-numeric', 'tabular-nums')
+  const compact = root.media('(max-width: 650px)')
+  compact.select(`${page} :is(th, td)`).minWidth('0').padding('9px 5px').fontSize('12px')
+    .textTransform('none').letterSpacing('normal').lineHeight('1.5')
+  compact.select(`${page} th`).overflowWrap('normal')
+  compact.select(`${page} td:not(:first-child)`).whiteSpace('nowrap')
 }
 
 function registerGuideExamples({ root, colors }: GuideStyleContext) {

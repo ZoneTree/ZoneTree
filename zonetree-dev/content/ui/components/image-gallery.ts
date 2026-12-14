@@ -282,9 +282,8 @@ const zoomIcon = html`<svg
 </svg>`
 
 /** Register with a Regor app and supply { url, title?, alt? } images. No report dependencies. */
-export function defineImageGallery() {
-  return defineComponent<ImageGalleryProps>(html`<div class="zt-image-gallery" role="group" :aria-label="label">
-  <figure class="zt-gallery-card" r-for="image in items" :key="image.url">
+export function defineImageGallery(links?: HTMLAnchorElement[]) {
+  const cards = links ? '' : html`<figure class="zt-gallery-card" r-for="image in items" :key="image.url">
     <figcaption><h3>{{ image.title }}</h3></figcaption>
     <button
       type="button"
@@ -301,7 +300,9 @@ export function defineImageGallery() {
       <span class="zt-gallery-open-label"
         >${expandIcon} View image</span>
     </button>
-  </figure>
+  </figure>`
+  return defineComponent<ImageGalleryProps>(html`<div class="zt-image-gallery" role="group" :aria-label="label">
+  ${cards}
   <dialog
     class="zt-image-gallery-dialog"
     :class="{ 'zt-gallery-fullscreen': fullscreen }"
@@ -469,7 +470,24 @@ export function defineImageGallery() {
     props: ['images', 'label'],
     context: head => {
       head.autoProps = false
-      return new ImageGallery(head.props)
+      const gallery = new ImageGallery(head.props)
+      // Articles can spread their chart links throughout the text and share one viewer.
+      links?.forEach((link, index) => {
+        const open = (event: MouseEvent) => {
+          if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button !== 0) return
+          event.preventDefault()
+          gallery.open(index, event)
+        }
+        onMounted(() => {
+          link.setAttribute('aria-haspopup', 'dialog')
+          link.addEventListener('click', open)
+        })
+        onUnmounted(() => {
+          link.removeAttribute('aria-haspopup')
+          link.removeEventListener('click', open)
+        })
+      })
+      return gallery
     },
   })
 }

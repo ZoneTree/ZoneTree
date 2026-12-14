@@ -1,6 +1,6 @@
 ---
-title: ZoneTree.Sql.Server Performance
-description: Latency and throughput of ZoneTree.Sql.Server over Unix sockets and TCP, measured with Native AOT on .NET 11, what the server adds to a network round trip, and how its results are checked against the embedded engine.
+title: ZoneTree.Sql.Server vs PostgreSQL and MySQL
+description: Compare query latency, concurrent readers and SQL dump imports across ZoneTree.Sql.Server, PostgreSQL and MySQL over TCP on Sakila, Northwind and Employees.
 nav:
   title: Performance
 ---
@@ -8,87 +8,167 @@ nav:
 <SectionHeader
   class="zt-guide-intro"
   eyebrow="ZONETREE.SQL.SERVER / PERFORMANCE"
-  title="Microseconds over the wire"
+  title="ZoneTree.Sql.Server vs PostgreSQL and MySQL"
   titleTag="h1"
   titleId="server-performance-title"
-  subtitle="Server and client run as separate processes on one machine, so each number includes a real round trip through the transport, the protocol, and the engine."/>
+  subtitle="ZoneTree.Sql.Server had the lowest median latency in all 52 query comparisons, the highest throughput in all 18 reader tests and the fastest SQL dump imports on all three databases."/>
 
-<Grid columns="1" columnsMd="3" class="gap-3 zt-guide-outcomes">
-  <Panel tone="accent" variant="surface" class="p-0" bodyClass="p-4"
-    ><strong>10.8 µs</strong>
-    <p>A point query at the median, over a Unix socket.</p></Panel>
-  <Panel class="p-0" bodyClass="p-4"
-    ><strong>174,000 tx/s</strong>
-    <p>Two-update transfers as atomic batches, from 16 threads over TCP.</p></Panel>
-  <Panel class="p-0" bodyClass="p-4"
-    ><strong>12M rows/s</strong>
-    <p>A table scan streamed to one client.</p></Panel>
-</Grid>
+<a class="zt-gallery-open" data-sql-chart="Server comparison">
+  <img src="https://raw.githubusercontent.com/ZoneTree/ZoneTree.Sql.Server/main/docs/images/readme-overview.svg"
+    width="1060" height="428" alt="ZoneTree.Sql.Server completed a four-table order lookup in 30.78 µs, served 848_502 employee lookups per second with 20 readers and imported Employees in 3.20 seconds."/>
+  <span><Icon name="tabler:arrows-maximize"/> Enlarge charts</span>
+</a>
 
-## How it was measured
+A four-table order lookup took **30.78 µs** over loopback TCP. Returning the
+highest salary for **300_024 employees** took **23.30 ms**. Both timings include
+the round trip, query execution and reading the entire result.
 
-- **Machine:** Intel Core Ultra 7 265KF (20 cores), Linux, .NET 11, Native AOT, Release builds.
-- **Processes:** a server process with the data and a client process that drives it, on one
-  machine, over a Unix socket or loopback TCP. The single-thread runs are pinned to performance
-  cores.
-- **Runs:** 100,000 rows, 5 seconds measured after 2 of warm-up, latency from a log-linear
-  histogram within about 6%.
+## Query latency
 
-[perf.md](https://github.com/ZoneTree/ZoneTree.Sql.Server/blob/main/docs/perf.md) has every
-workload, the full tables, and the commands that rerun them with `ztsql-bench`.
+The client ran 26 queries on Sakila, Northwind and Employees as both prepared
+statements and ad hoc SQL. All three engines returned matching results for **191 inputs** in both modes.
 
-## Results
+The chart compares the 24 core prepared queries with the **faster of PostgreSQL
+and MySQL** for each query. The full report includes two more queries that fetch
+every column of a film.
 
-| Workload | Result | Setup |
-| --- | --- | --- |
-| Point query by key | 76,000 queries/s; 10.8 µs median | 1 client thread, Unix socket |
-| Range query, 50 rows | 28,000 queries/s; 30.7 µs median | 1 client thread, Unix socket |
-| Table scan | 12 million rows/s | 1 client thread, Unix socket |
-| Point query by key | 75,000 queries/s; p99 17 µs | 1 client thread, TCP with inline completions |
-| Point query by key | 276,000 queries/s | 16 client threads, TCP |
-| Transfer: an atomic batch of two updates | 174,000 transactions/s | 16 client threads, TCP |
+<a class="zt-gallery-open" data-sql-chart="Prepared queries">
+  <img src="https://raw.githubusercontent.com/ZoneTree/ZoneTree.Sql.Server/main/docs/images/readme-queries.svg"
+    width="1060" height="596" loading="lazy" alt="Prepared median speedups range from 1.06× for a film title lookup to 8.70× for peak salary per employee."/>
+</a>
 
-## What the server adds
+On the single-row film lookup, the gap to PostgreSQL was less than a microsecond.
+On the full salary report, ZoneTree.Sql.Server was **8.70× faster** than the
+next fastest engine.
 
-The floor is PureGate.Socket echoing a point query's request and response sizes through the same
-transport. Over a Unix socket, a point query through the server takes about 3.5 µs more than that
-echo at the median, and its p99 is the echo's. Of that, the server's own path, from request to
-staged response, costs about 300 ns.
+| Median time | ZoneTree.<wbr/>Sql.Server | PostgreSQL | MySQL |
+| --- | ---: | ---: | ---: |
+| Film title by ID | **10.57 µs** | 11.21 µs | 20.11 µs |
+| Four-table order details | **30.78 µs** | 66.37 µs | 61.06 µs |
+| Peak pay per employee | **23.30 ms** | 202.67 ms | 204.62 ms |
 
-- **Results are columnar.** The server copies the columns of the engine's batches into the
-  response, about 8 ns per row, and the client reads them in place. The server's path allocates
-  nothing for a result's rows, whether it sends them in the response or streams them.
-- **Prepared once.** After the first execution a statement travels as its number and its
-  parameters, and the server runs the plan it kept.
-- **Writes scale with clients.** At 16 threads, inserts, updates, and transfers reach 0.41 to
-  0.65 of the embedded engine's throughput. Bulk loads of 1,000 rows a batch match it at 4
-  threads.
+ZoneTree.Sql.Server also recorded the lowest **95th percentile latency in 49 of
+52 cases**. The three exceptions were prepared statements. PostgreSQL led on
+film titles by ID and orders in 2016. MySQL led on customer lookups by last name.
 
-## Correctness
+[All median and p95 timings](https://github.com/ZoneTree/ZoneTree.Sql.Server/blob/main/docs/perf-query.md#full-results) · [Query definitions and inputs](https://github.com/ZoneTree/ZoneTree.Sql/blob/main/benchmarks/ZoneTree.Sql.Query/Queries.cs)
 
-- **SQL result parity.** SQLite's sqllogictest corpus, 5.9 million records, gives byte-identical
-  results through the server and directly through ZoneTree.Sql, also with every value stored out
-  of row and every result streamed a row at a time. This checks the server against the engine,
-  not SQLite compatibility.
-- **Transactions and crashes.** Chaos tests cut connections and kill sessions during money
-  transfers; crash tests kill ztsqld with `SIGKILL` mid-commit. Every acknowledged transfer is
-  present exactly once after recovery.
-- **Protocol robustness.** A fuzzer has sent more than 200 million malformed and valid frames, to
-  the request handler and over sockets.
+## Concurrent readers
 
-[testing.md](https://github.com/ZoneTree/ZoneTree.Sql.Server/blob/main/docs/testing.md) has the
-tools, their options, and their results.
+Employee lookups peaked at **894_796 queries per second with 16 readers**.
+The other two workloads peaked at 20 readers, with **716_104 film range queries**
+and **403_140 four-table order lookups** per second.
+
+<a class="zt-gallery-open" data-sql-chart="Concurrent readers">
+  <img src="https://raw.githubusercontent.com/ZoneTree/ZoneTree.Sql.Server/main/docs/images/server-readers.svg"
+    width="1060" height="478" loading="lazy" alt="ZoneTree.Sql.Server led at all six reader counts. At 20 readers the order lookup reached 403_140 queries per second versus 203_684 for PostgreSQL and 49_640 for MySQL."/>
+</a>
+
+Each reader used its own TCP connection and prepared statement. After warming up,
+each ran 5_000 queries, cycling through 16 film ranges, 12 order IDs or 16 employee
+IDs. The reported rate covers all readers from the first start to the last finish.
+
+[Throughput at every reader count](https://github.com/ZoneTree/ZoneTree.Sql.Server/blob/main/docs/perf-query.md#concurrent-readers)
+
+## SQL dump imports
+
+ZoneTree.Sql.Server loaded **3_919_015 Employees rows in 3.20 seconds** with
+`ztsql`. PostgreSQL took 50.68 seconds with `psql` and MySQL took 54.91 seconds
+with `mysql`. Timing included CLI startup, table creation, inserts, commit
+and secondary indexes.
+
+<a class="zt-gallery-open" data-sql-chart="SQL dump imports">
+  <img src="https://raw.githubusercontent.com/ZoneTree/ZoneTree.Sql.Server/main/docs/images/server-imports.svg"
+    width="1060" height="394" loading="lazy" alt="ZoneTree.Sql.Server imported Sakila in 0.245 seconds, Northwind in 0.602 seconds and Employees in 3.200 seconds."/>
+</a>
+
+**Each dump has one `INSERT` per row.** Inside a transaction, `ztsql` streams
+consecutive single-line inserts for the server to execute in order. The other
+clients execute each statement individually. Multi-row inserts, PostgreSQL
+`COPY` and MySQL `LOAD DATA` are separate workloads.
+
+ZoneTree.Sql.Server used the fewest CPU seconds and added the least disk space
+in each import. PostgreSQL used the least peak memory, including the file cache.
+
+[Import time, CPU, peak memory and disk](https://github.com/ZoneTree/ZoneTree.Sql.Server/blob/main/docs/perf-imports.md#time-and-resources)
+
+## Concurrent writes
+
+In a separate test, one or 16 client threads used the native API over loopback
+TCP to write to an **in-memory database**. A transfer sent two updates as one atomic
+batch. The server could retry the batch on a conflict without another round trip.
+
+| Operations per second | 1 thread | 16 threads |
+| --- | ---: | ---: |
+| Single-row inserts | 23_232 | 187_733 |
+| Updates by primary key | 18_157 | 182_040 |
+| Atomic transfers | 23_508 | 174_012 |
+
+[Native API results over TCP and Unix sockets](https://github.com/ZoneTree/ZoneTree.Sql.Server/blob/main/docs/perf.md) · <a href="/docs/server/client/#atomic-batches">Atomic batches</a>
+
+## CPU under sustained load
+
+We tested three ways for ZoneTree.Sql.Server and its client to wait for data.
+In the default mode the caller can read its own reply and briefly poll before
+sleeping. Compared with a background reader, this
+reduced **combined CPU time per query by 48.7%** at the median across 12 workloads.
+
+<a class="zt-gallery-open" data-sql-chart="Client and server CPU">
+  <img src="https://raw.githubusercontent.com/ZoneTree/ZoneTree.Sql.Server/main/docs/images/server-cpu.svg"
+    width="1060" height="470" loading="lazy" alt="Both synchronous modes used less combined CPU time per query than the background reader on all three queries at 1, 4, 8 and 20 readers."/>
+</a>
+
+At 20 readers, the default mode used more cores and resident memory while
+completing **2.87× to 4.21× as many queries per second**. Most of the CPU
+savings came from synchronous reads. Adding brief polling helped latency most
+with one or four readers and cost 3.5% more CPU per query at the median.
+
+This experiment used an instrumented build and a fixed two-second load per case.
+It compares three configurations of ZoneTree.Sql.Server on the same host.
+
+[CPU and memory measurements](https://github.com/ZoneTree/ZoneTree.Sql.Server/blob/main/docs/perf-query.md#cpu-and-memory-under-sustained-load)
+
+## Correctness and recovery
+
+Server results matched the embedded engine across **5_939_794 sqllogictest
+records**, including a run that streamed one row at a time. Both paths had the
+same 82 differences from SQLite's expected results.
+
+Tests interrupted connections and killed sessions during 7.3 million acknowledged
+transfers. Twelve more rounds killed the server during commits. Every acknowledged
+transfer in these tests survived exactly once.
+
+[Result validation, recovery and protocol testing](https://github.com/ZoneTree/ZoneTree.Sql.Server/blob/main/docs/testing.md)
+
+## Reproduce the results
+
+We used an Intel Core Ultra 7 265KF, 62 GiB RAM, NVMe storage and Linux x64.
+We ran one server at a time. A .NET 11 Release Native AOT client used each
+server's ADO.NET provider over loopback TCP without TLS. Connection setup
+stayed outside the query timers. The runner prepared the databases,
+updated statistics and restarted each server before validation and timing.
+
+Clone [ZoneTree.Sql.Server](https://github.com/ZoneTree/ZoneTree.Sql.Server) and
+[ZoneTree.Sql](https://github.com/ZoneTree/ZoneTree.Sql) side by side. Install the
+[benchmark prerequisites](https://github.com/ZoneTree/ZoneTree.Sql.Server/blob/main/docs/perf-imports.md#run-the-benchmarks)
+and run this command from the server repository.
+
+```bash
+python3 scripts/bench-server.py
+```
+
+The runner starts private servers, imports the three databases, checks results
+and measures individual and concurrent queries. Use `--phase queries` to reuse
+existing imports or `--phase imports` for imports alone.
 
 <Panel class="p-0 zt-guide-next-panel" bodyClass="p-5">
-  <strong>Try it on your machine</strong>
-  <p>
-    Install ztsqld, create a database, and query it from .NET in a few minutes.
-  </p>
-  <Flex wrap="true" class="gap-3"
-    ><BtnLink
-      href="/docs/server/getting-started/"
-      tone="accent"
-      icon="tabler:arrow-right"
-      iconPosition="end"
-      >Get started</BtnLink></Flex>
+  <strong>Try the server with your own data</strong>
+  <p>Start ztsqld, connect with the SQL shell and run your first query.</p>
+  <Flex wrap="true" class="gap-3">
+    <BtnLink href="/docs/server/getting-started/" tone="accent" icon="tabler:arrow-right" iconPosition="end">Get started</BtnLink>
+    <BtnLink href="/docs/sql/performance/">Embedded benchmarks</BtnLink>
+  </Flex>
 </Panel>
+
+<div id="sql-chart-viewer"></div>
+<RegorApp src="../benchmark/modules/sql-charts.ts"/>
