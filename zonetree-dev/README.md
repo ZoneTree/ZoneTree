@@ -83,6 +83,13 @@ The component has no benchmark dependencies. `images` accepts plain arrays or
 Regor refs. Replacing the images closes an open viewer. Shared styling lives in
 `content/ui/image-gallery-styles.ts`, registered by the documentation plugin.
 
+The [embedded](content/docs/sql/performance.mdx) and [server](content/docs/server/performance.mdx)
+performance pages use the SVGs from the ZoneTree.Sql and ZoneTree.Sql.Server
+repositories. When those checkouts sit next to ZoneTree, the asset plugin publishes
+their original charts with content hashes. Otherwise it keeps the GitHub image URLs.
+Restart the dev server after changing a sibling SVG. The links on each page share
+one gallery and open the SVGs directly when JavaScript is disabled.
+
 `/docs/benchmark/` is a single Regor report explorer. Its PureStack asset plugin
 (`content/ui/benchmark-assets.ts`) discovers every
 `benchmarks/profile-store/reference/**/latest.json` directly from the repository,

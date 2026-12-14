@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { readFile, readdir } from 'node:fs/promises'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { definePlugin } from 'purestack'
@@ -18,6 +19,25 @@ export const benchmarkAssetsPlugin = definePlugin({
   assets: config => ({
     namespace: 'benchmarks',
     async processPage(input) {
+      // Use the README figures from sibling checkouts when available. A standalone
+      // site checkout can still use the original URLs without a network build step.
+      for (const link of input.document.querySelectorAll('a[data-sql-chart]')) {
+        const image = link.querySelector('img')
+        const url = image?.getAttribute('src') ?? ''
+        const match = /^https:\/\/raw\.githubusercontent\.com\/ZoneTree\/(ZoneTree\.Sql(?:\.Server)?)\/main\/docs\/images\/([\w-]+\.svg)$/.exec(url)
+        if (!image || !match) throw new Error(`Invalid SQL chart: ${url}`)
+        const [, repo, file] = match
+        const source = resolve(config.contentDir, '../../..', repo, 'docs/images', file)
+        let src = url
+        if (existsSync(source)) {
+          const svg = await readFile(source)
+          const hash = createHash('sha256').update(svg).digest('hex').slice(0, 16)
+          src = await input.emit(`${repo}/${hash}-${file}`, svg)
+          image.setAttribute('src', src)
+        }
+        link.setAttribute('href', src)
+      }
+
       const explorer = input.document.querySelector('[data-benchmark-catalog]')
       if (!explorer) return
       const root = resolve(config.contentDir, '../../benchmarks/profile-store/reference')
