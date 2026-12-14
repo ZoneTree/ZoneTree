@@ -8,11 +8,14 @@ export function defineServerSpotlight() {
     </p>
     <h2 id="zt-server-title">A database server.<br/>Microseconds away.</h2>
     <p>
-      <strong>ZoneTree.Sql.Server</strong> is a relational database server for
-      .NET. Run ztsqld, a native executable, or host the server in your own
-      application. Clients connect over TCP or Unix sockets with ADO.NET,
-      Dapper, or a native client. Users, TLS, and administration in SQL come
-      built in.
+      <strong>ZoneTree.Sql.Server</strong> is a relational database server with
+      concurrent writers, parallel queries and serializable transactions by default.
+      Run ztsqld on its own or host the server in your application. Clients use a
+      language-independent wire protocol over TCP or Unix sockets.
+    </p>
+    <p>
+      In our loopback TCP tests, ZoneTree.Sql.Server beat PostgreSQL and MySQL
+      on median latency in <strong>all 52 query comparisons</strong>.
     </p>
     <div class="zt-server-links">
       <a class="zt-text-link" href="/docs/server/"
@@ -32,15 +35,15 @@ export function defineServerSpotlight() {
     <code class="zt-server-commands"
       ><span><b>$</b> ztsqld run --data /srv/db</span><span><b>$</b> ztsql zt://app@db/shop</span></code>
     <table class="zt-server-figures">
-      <caption id="zt-server-caption">Through the server, on one machine</caption>
+      <caption id="zt-server-caption">Loopback TCP on one 20-core host</caption>
       <tbody>
-        <tr><th scope="row">Point query, median</th><td>10.8 µs</td></tr>
-        <tr><th scope="row">Transfers, 16 threads</th><td>174k/s</td></tr>
-        <tr><th scope="row">Table scan</th><td>12M rows/s</td></tr>
+        <tr><th scope="row">Four-table order lookup, median</th><td>30.78 µs</td></tr>
+        <tr><th scope="row">Employee lookups, 16 readers</th><td>894_796/s</td></tr>
+        <tr><th scope="row">SQL import, 3_919_015 rows</th><td>3.20 s</td></tr>
       </tbody>
     </table>
     <a class="zt-server-method" href="/docs/server/performance/"
-      >Native AOT, client and server in separate processes <Icon name="tabler:arrow-right"/></a>
+      >Compare with PostgreSQL and MySQL <Icon name="tabler:arrow-right"/></a>
   </figure>
 </aside>`)
 }
