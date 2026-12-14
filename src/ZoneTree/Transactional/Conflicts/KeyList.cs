@@ -1,35 +1,34 @@
 using System.Numerics;
 using System.Runtime.ExceptionServices;
+using System.Runtime.InteropServices;
 
 namespace ZoneTree.Transactional.Conflicts;
 
 /// <summary>
-/// The keys a transaction read or wrote. Adding is a list append; duplicates are
-/// removed only when the list doubles and when the keys are taken. Ordered, distinct
-/// keys need no compaction or sorting, so collecting them takes linear work.
+/// The keys a transaction read or wrote. Remove duplicates when the list has
+/// doubled or when the keys are taken. Ordered, distinct keys need just one
+/// comparison per append after the first key.
 /// </summary>
 /// <remarks>
-/// The keys are sorted in a copy, which is returned, and the list keeps them for a
-/// rollback, which reads it to find every key the transaction wrote. A large list is
-/// sorted on several threads, because its sort holds a commit or the writes of the
-/// transaction while it runs.
+/// Compaction keeps an increasing subsequence in the list and sorts only the
+/// remaining keys. A commit takes a copy, so rollback can still find every key.
 /// </remarks>
 internal sealed class KeyList<TKey>
 {
   /// <summary>
-  /// The fewest keys a thread sorts. A list of twice as many keys or more is sorted
-  /// on several threads.
+  /// The fewest keys a thread sorts in a parallel sort of the unordered tail.
   /// </summary>
-  internal const int MinimumRunLength = 1 << 15;
+  internal const int MinimumRunLength = 1 << 13;
+
+  const int MinimumCompactionSize = 64;
 
   readonly IComparer<TKey> Comparer;
 
-  List<TKey> Keys = new();
+  readonly List<TKey> Keys = new();
 
-  int CompactionThreshold = 64;
+  int CompactionThreshold = MinimumCompactionSize;
 
-  // A negative value means a duplicate or an out-of-order key was found.
-  // Otherwise only the suffix added since the last check needs comparing.
+  // Only the keys added since the last compaction need checking.
   int OrderedPrefixLength;
 
   public KeyList(IComparer<TKey> comparer)
@@ -43,51 +42,119 @@ internal sealed class KeyList<TKey>
   {
     Keys.Add(key);
     if (Keys.Count >= CompactionThreshold)
-    {
-      if (!AreKeysOrdered())
-      {
-        Keys = new List<TKey>(SortDistinct());
-        OrderedPrefixLength = Keys.Count;
-      }
-      CompactionThreshold = Math.Max(64, Keys.Count * 2);
-    }
+      Compact();
+  }
+
+  /// <summary>
+  /// Copies a batch in any order, checking for compaction once after the append.
+  /// </summary>
+  public void AddRange(ReadOnlySpan<TKey> keys)
+  {
+#if NET8_0_OR_GREATER
+    Keys.AddRange(keys);
+#else
+    Keys.EnsureCapacity(checked(Keys.Count + keys.Length));
+    foreach (ref readonly var key in keys)
+      Keys.Add(key);
+#endif
+    if (Keys.Count >= CompactionThreshold)
+      Compact();
   }
 
   /// <summary>
   /// Returns the distinct keys in ascending order.
   /// </summary>
-  public TKey[] ToDistinctArray() => AreKeysOrdered() ? Keys.ToArray() : SortDistinct();
-
-  bool AreKeysOrdered()
+  public TKey[] ToDistinctArray()
   {
-    if (OrderedPrefixLength < 0)
-      return false;
-    for (var i = Math.Max(1, OrderedPrefixLength); i < Keys.Count; ++i)
+    Compact();
+    return Keys.ToArray();
+  }
+
+  void Compact()
+  {
+    var keys = CollectionsMarshal.AsSpan(Keys);
+    for (var i = Math.Max(1, OrderedPrefixLength); i < keys.Length; ++i)
     {
-      if (Comparer.Compare(Keys[i - 1], Keys[i]) >= 0)
+      if (Comparer.Compare(keys[i - 1], keys[i]) >= 0)
       {
-        OrderedPrefixLength = -1;
-        return false;
+        CompactUnordered(keys, i);
+        break;
       }
     }
     OrderedPrefixLength = Keys.Count;
-    return true;
+    CompactionThreshold = Keys.Count > int.MaxValue / 2
+        ? int.MaxValue : Math.Max(MinimumCompactionSize, Keys.Count * 2);
   }
 
-  /// <summary>
-  /// Returns a sorted copy of the keys without duplicates.
-  /// </summary>
-  TKey[] SortDistinct()
+  void CompactUnordered(Span<TKey> keys, int prefix)
   {
-    var keys = Sort(Keys.ToArray());
-    var length = Math.Min(keys.Length, 1);
-    for (var i = 1; i < keys.Length; ++i)
+    // A small list costs less to sort in place than to allocate a merge buffer.
+    if (keys.Length <= MinimumCompactionSize)
     {
-      if (Comparer.Compare(keys[length - 1], keys[i]) != 0)
-        keys[length++] = keys[i];
+      keys.Sort(Comparer);
+      var count = Deduplicate(keys);
+      Keys.RemoveRange(count, keys.Length - count);
+      return;
     }
-    Array.Resize(ref keys, length);
-    return keys;
+    // Keep extending the strictly increasing prefix. The keys we pass over
+    // stay in [prefix, i), so a stray key between batches can end up alone
+    // in the tail even when both batches are large.
+    for (var i = prefix + 1; i < keys.Length; ++i)
+    {
+      if (Comparer.Compare(keys[prefix - 1], keys[i]) < 0)
+      {
+        (keys[prefix], keys[i]) = (keys[i], keys[prefix]);
+        ++prefix;
+      }
+    }
+    // The tail can itself be an ordered batch below the preceding keys.
+    var tail = keys[prefix..].ToArray();
+    for (var i = 1; i < tail.Length; ++i)
+    {
+      if (Comparer.Compare(tail[i - 1], tail[i]) > 0)
+      {
+        tail = Sort(tail);
+        break;
+      }
+    }
+    var distinct = Deduplicate(tail);
+    MergeDistinct(keys, prefix, tail.AsSpan(0, distinct));
+  }
+
+  int Deduplicate(Span<TKey> sorted)
+  {
+    var length = 1;
+    for (var i = 1; i < sorted.Length; ++i)
+    {
+      if (Comparer.Compare(sorted[i - 1], sorted[i]) == 0)
+        continue;
+      if (length != i)
+        sorted[length] = sorted[i];
+      ++length;
+    }
+    return length;
+  }
+
+  // Merge backwards so the output cannot overwrite an unread key. Duplicates
+  // leave a single gap between the untouched prefix and the merged suffix.
+  void MergeDistinct(Span<TKey> keys, int left, ReadOnlySpan<TKey> right)
+  {
+    int write = keys.Length, j = right.Length;
+    while (left > 0 && j > 0)
+    {
+      var order = Comparer.Compare(keys[left - 1], right[j - 1]);
+      if (order >= 0)
+      {
+        keys[--write] = keys[--left];
+        if (order == 0)
+          --j;
+      }
+      else
+        keys[--write] = right[--j];
+    }
+    write -= j;
+    right[..j].CopyTo(keys[write..]);
+    Keys.RemoveRange(left, write - left);
   }
 
   /// <summary>
