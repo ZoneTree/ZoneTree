@@ -52,6 +52,10 @@ internal sealed class MvccTransaction<TKey, TValue> :
   /// </summary>
   readonly object AddLock = new();
 
+  // Guarded by AddLock. A pulse wakes all waiters. A call that has to
+  // wait again sets the flag again before releasing the monitor.
+  bool HasWaitingAdds;
+
   /// <summary>
   /// True once a write failed in the storage tree. The transaction is rolled back,
   /// and a commit that waited for the write fails.
@@ -316,8 +320,11 @@ internal sealed class MvccTransaction<TKey, TValue> :
   {
     lock (AddLock)
     {
-      while (IsAdding(in key))
+      while (AddingKeys is { Count: > 0 } && FindAddingKey(in key) >= 0)
+      {
+        HasWaitingAdds = true;
         Monitor.Wait(AddLock);
+      }
       (AddingKeys ??= new()).Add(key);
     }
   }
@@ -326,31 +333,29 @@ internal sealed class MvccTransaction<TKey, TValue> :
   {
     lock (AddLock)
     {
-      var comparer = Tree.KeyComparer;
-      for (var i = 0; i < AddingKeys.Count; ++i)
+      // A lone TryAdd owns the only entry, so it needs no key comparison.
+      if (AddingKeys.Count == 1)
+        AddingKeys.Clear();
+      else
+        AddingKeys.RemoveAt(FindAddingKey(in key));
+      if (HasWaitingAdds)
       {
-        if (comparer.Compare(AddingKeys[i], key) == 0)
-        {
-          AddingKeys.RemoveAt(i);
-          break;
-        }
+        HasWaitingAdds = false;
+        Monitor.PulseAll(AddLock);
       }
-      Monitor.PulseAll(AddLock);
     }
   }
 
-  // Called under AddLock. The running TryAdd calls are few: at most one per thread.
-  bool IsAdding(in TKey key)
+  // Called under AddLock, with at most one entry per running thread.
+  int FindAddingKey(in TKey key)
   {
-    if (AddingKeys == null)
-      return false;
     var comparer = Tree.KeyComparer;
-    foreach (var adding in AddingKeys)
+    for (var i = 0; i < AddingKeys.Count; ++i)
     {
-      if (comparer.Compare(adding, key) == 0)
-        return true;
+      if (comparer.Compare(AddingKeys[i], key) == 0)
+        return i;
     }
-    return false;
+    return -1;
   }
 
   public bool TryGetForInsert(in TKey key, out TValue value)
@@ -449,8 +454,7 @@ internal sealed class MvccTransaction<TKey, TValue> :
             // A version without its status record would look committed after a crash.
             else if (!IsStatusStored)
               throw new TransactionAbortedException(TransactionId);
-            for (var i = 0; i < count; ++i)
-              WrittenKeys.Add(keys[i]);
+            WrittenKeys.AddRange(keys);
           }
           Tree.Storage.UpsertMany(versionedKeys.AsSpan(0, count), versionedValues.AsSpan(0, count));
         }

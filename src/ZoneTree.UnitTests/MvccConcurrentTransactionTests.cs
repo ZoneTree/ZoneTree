@@ -84,8 +84,9 @@ public sealed class MvccConcurrentTransactionTests
   /// TryAdd calls of one key in one transaction read and write it one at a time: one of them adds
   /// the key, and the others see its value.
   /// </summary>
-  [Test]
-  public void ConcurrentTryAddsOfOneKeyAddItOnce()
+  [TestCase(1)]
+  [TestCase(2)]
+  public void ConcurrentTryAddsAddEachKeyOnce(int keysPerRound)
   {
     const int keyCount = 300;
     using var tree = OpenTree();
@@ -93,15 +94,16 @@ public sealed class MvccConcurrentTransactionTests
     var addCounts = new int[keyCount];
     var addedValues = new int[keyCount];
     var actions = Enumerable.Range(1, Math.Clamp(Environment.ProcessorCount, 4, 16))
-        .Select(value => (Action<int>)(key =>
+        .Select(value => (Action<int>)(round =>
         {
+          var key = round * keysPerRound + value % keysPerRound;
           if (!transaction.TryAdd(key, value, out _))
             return;
           Interlocked.Increment(ref addCounts[key]);
           addedValues[key] = value;
         }))
         .ToArray();
-    RunTogether(keyCount, actions);
+    RunTogether(keyCount / keysPerRound, actions);
     Assert.That(addCounts, Is.All.EqualTo(1));
     for (var key = 0; key < keyCount; ++key)
     {

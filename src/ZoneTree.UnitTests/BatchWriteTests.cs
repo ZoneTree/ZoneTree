@@ -199,6 +199,31 @@ public sealed class BatchWriteTests
   }
 
   [Test]
+  public void ACommitConflictOnAnInterleavedKeyRollsBackAllBatches()
+  {
+    var files = new PowerLossFileStreamProvider();
+    using var tree = Factory(files, WriteAheadLogMode.Shared).CreateTransactional();
+    using var tx = tree.BeginTransaction(TransactionIsolationLevel.Serializable);
+    for (var start = 0; start < 512; start += 128)
+    {
+      var batch = Enumerable.Range(start, 128).ToArray();
+      tx.UpsertMany(batch, batch.Select(key => key + 1).ToArray());
+      tx.Upsert(-1, 42);
+    }
+    tx.DeleteMany([127, 2, 128, 2]);
+    using (var other = tree.BeginTransaction())
+    {
+      other.Upsert(-1, 7);
+      other.Commit();
+    }
+    // The conflict is discovered after the commit has taken the sorted keys.
+    // Rolling back must still be able to retrieve them all.
+    Assert.That(tx.TryCommit(), Is.False);
+    Assert.That(Read(tree, -1), Is.EqualTo(7));
+    Assert.That(CountVisible(tree, 0, 512), Is.Zero);
+  }
+
+  [Test]
   public void UpsertManyChecksItsArguments()
   {
     var files = new PowerLossFileStreamProvider();

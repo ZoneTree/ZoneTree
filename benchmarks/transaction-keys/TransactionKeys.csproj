@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <KeyListSource Condition="'$(KeyListSource)' == ''">../../src/ZoneTree/Transactional/Conflicts/KeyList.cs</KeyListSource>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(KeyListSource)" Link="KeyList.cs" />
+  </ItemGroup>
+</Project>
