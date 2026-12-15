@@ -36,17 +36,28 @@ public sealed class BPlusTreeSeekableIterator<TKey, TValue>
     BPlusTree = bTree;
   }
 
-  void EnsurePositioned()
+  // Every range seek also probes the mutable segment, often empty after a merge.
+  // Remember an empty position until the next seek, which must see later inserts.
+  bool PositionOnEmptyTree()
   {
-    if (IsPositioned)
-      return;
-    CurrentNode = BPlusTree.GetFirstIterator();
     IsPositioned = true;
+    if (BPlusTree.Length != 0)
+      return false;
+    CurrentNode = null;
+    return true;
+  }
+
+  bool EnsurePositioned()
+  {
+    if (!IsPositioned && !PositionOnEmptyTree())
+      CurrentNode = BPlusTree.GetFirstIterator();
+    return CurrentNode != null;
   }
 
   public bool Next()
   {
-    EnsurePositioned();
+    if (!EnsurePositioned())
+      return false;
     if (CurrentNode.Next())
       return true;
 
@@ -60,7 +71,8 @@ public sealed class BPlusTreeSeekableIterator<TKey, TValue>
 
   public bool Prev()
   {
-    EnsurePositioned();
+    if (!EnsurePositioned())
+      return false;
     if (CurrentNode.Previous())
       return true;
 
@@ -74,7 +86,8 @@ public sealed class BPlusTreeSeekableIterator<TKey, TValue>
 
   public bool SeekBegin()
   {
-    IsPositioned = true;
+    if (PositionOnEmptyTree())
+      return false;
     CurrentNode = BPlusTree.GetFirstIterator();
     CurrentNode.SeekBegin();
     return HasCurrent;
@@ -82,7 +95,8 @@ public sealed class BPlusTreeSeekableIterator<TKey, TValue>
 
   public bool SeekEnd()
   {
-    IsPositioned = true;
+    if (PositionOnEmptyTree())
+      return false;
     CurrentNode = BPlusTree.GetLastIterator();
     CurrentNode.SeekEnd();
     return HasCurrent;
@@ -90,14 +104,16 @@ public sealed class BPlusTreeSeekableIterator<TKey, TValue>
 
   public bool SeekToFirstGreaterOrEqualElement(in TKey key)
   {
-    IsPositioned = true;
+    if (PositionOnEmptyTree())
+      return false;
     CurrentNode = BPlusTree.GetIteratorWithFirstKeyGreaterOrEqual(in key);
     return HasCurrent;
   }
 
   public bool SeekToLastSmallerOrEqualElement(in TKey key)
   {
-    IsPositioned = true;
+    if (PositionOnEmptyTree())
+      return false;
     CurrentNode = BPlusTree.GetIteratorWithLastKeySmallerOrEqual(in key);
     return HasCurrent;
   }
