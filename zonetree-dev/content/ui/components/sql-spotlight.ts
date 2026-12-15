@@ -33,9 +33,9 @@ export function defineSqlSpotlight() {
     <table class="zt-sql-speedups">
       <caption id="zt-sql-caption">Times faster than SQLite</caption>
       <tbody>
-        <tr><th scope="row">Autocommit inserts</th><td>21x</td></tr>
-        <tr><th scope="row">Point reads, 16 threads</th><td>4.7x</td></tr>
-        <tr><th scope="row">GROUP BY over 2M rows</th><td>69x</td></tr>
+        <tr><th scope="row">Autocommit inserts</th><td>17.27×</td></tr>
+        <tr><th scope="row">Point reads, 16 threads</th><td>5.72×</td></tr>
+        <tr><th scope="row">Group 2M rows into 10 buckets</th><td>90.92×</td></tr>
       </tbody>
     </table>
     <a class="zt-sql-method" href="/docs/sql/performance/"
