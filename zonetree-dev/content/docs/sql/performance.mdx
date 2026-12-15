@@ -15,21 +15,21 @@ nav:
 
 <a class="zt-gallery-open" data-sql-chart="Native throughput">
   <img src="https://raw.githubusercontent.com/ZoneTree/ZoneTree.Sql/main/docs/images/readme-throughput.svg"
-    width="1060" height="342" alt="ZoneTree.Sql handled 5.67× as many primary key lookups, 16.63× as many individual inserts and 14.19× as many operations in a 95% read workload as SQLite."/>
+    width="1060" height="342" alt="ZoneTree.Sql handled 5.86× as many primary key lookups, 17.27× as many individual inserts and 11.43× as many operations in a 95% read workload as SQLite."/>
   <span><Icon name="tabler:arrows-maximize"/> Enlarge charts</span>
 </a>
 
-With **20 readers**, ZoneTree.Sql served **13_354_166 primary key lookups per second**
-across a million profiles. SQLite served 2_353_500. Both engines ran inside the
+With **20 readers**, ZoneTree.Sql served **14_039_028 primary key lookups per second**
+across a million profiles. SQLite served 2_396_541. Both engines ran inside the
 application on the same 20-core machine.
 
 ## Reads and writes
 
-With a separate commit for each insert, one ZoneTree.Sql writer added **261_199 profiles
-per second** while maintaining three secondary indexes. SQLite added 15_710. Both used WAL with `synchronous=NORMAL`.
+With a separate commit for each insert, one ZoneTree.Sql writer added **272_487 profiles
+per second** while maintaining three secondary indexes. SQLite added 15_779. Both used WAL with `synchronous=NORMAL`.
 
 With **all 1_000_000 profiles in one transaction**, SQLite led through the native API
-with 489_659 rows/s against 454_089. ZoneTree.Sql led on the same bulk load through
+with 501_384 rows/s against 486_250. ZoneTree.Sql led on the same bulk load through
 ADO.NET and Dapper.
 
 [All 33 comparisons by API](https://github.com/ZoneTree/ZoneTree.Sql/blob/main/docs/perf.md#reads-and-writes)
@@ -37,20 +37,19 @@ ADO.NET and Dapper.
 ## Concurrent transactions
 
 A bank transfer reads two accounts, updates both balances and commits them together.
-With 16 clients, ZoneTree.Sql completed **171_073 transfers per second**, just over
-three times SQLite's rate.
+With 16 clients, ZoneTree.Sql completed **154_159 transfers per second**, 2.58× SQLite's rate.
 
 | 16 clients | ZoneTree.Sql ops/s | SQLite ops/s | Speedup |
 | --- | ---: | ---: | ---: |
-| 95% reads, 5% updates | 5_051_296 | 356_033 | 14.19× |
-| 50% reads, 50% updates | 430_731 | 186_704 | 2.31× |
-| Bank transfers | 171_073 | 55_875 | 3.06× |
-| Orders and payments | 43_195 | 11_018 | 3.92× |
-| Durable inserts | 3_274 | 406 | 8.06× |
+| 95% reads, 5% updates | 4_069_938 | 355_929 | 11.43× |
+| 50% reads, 50% updates | 518_191 | 173_792 | 2.98× |
+| Bank transfers | 154_159 | 59_695 | 2.58× |
+| Orders and payments | 43_321 | 10_019 | 4.32× |
+| Durable inserts | 3_242 | 391 | 8.28× |
 
 For durable inserts, both engines used `synchronous=FULL` so each commit
-waited for a disk sync. With one writer, ZoneTree.Sql committed 400 inserts/s
-and SQLite committed 413. With 16 writers, ZoneTree.Sql
+waited for a disk sync. With one writer, ZoneTree.Sql committed 398 inserts/s
+and SQLite committed 414. With 16 writers, ZoneTree.Sql
 could share a single sync across concurrent commits.
 
 [Transaction results](https://github.com/ZoneTree/ZoneTree.Sql/blob/main/docs/perf.md#concurrent-transactions) · <a href="/docs/sql/transactions-and-storage/">Isolation and durability</a>
@@ -63,16 +62,16 @@ Across the full set, both engines returned matching results for **191 inputs**.
 
 <a class="zt-gallery-open" data-sql-chart="Prepared queries">
   <img src="https://raw.githubusercontent.com/ZoneTree/ZoneTree.Sql/main/docs/images/readme-queries.svg"
-    width="1060" height="525" loading="lazy" alt="Prepared query speedups over SQLite range from 1.1× for filtering salaries to 36.4× for grouping order lines by product."/>
+    width="1060" height="525" loading="lazy" alt="Prepared query speedups over SQLite range from 1.3× for customer payments to 41.8× for grouping order lines by product."/>
 </a>
 
 The biggest gain came from Northwind. Grouping **609_283 order lines** by product
-took **4.76 ms** in ZoneTree.Sql and **173.18 ms** in SQLite. On Employees,
-returning the highest salary for each of 300_024 people took 22.72 ms and
-164.72 ms respectively.
+took **4.57 ms** in ZoneTree.Sql and **191.35 ms** in SQLite. On Employees,
+returning the highest salary for each of 300_024 people took 20.36 ms and
+158.61 ms respectively.
 
 With 20 readers cycling through 16 employee IDs, ZoneTree.Sql reached
-**29_057_174 lookups per second**. This test repeatedly reads a small set of keys.
+**30_825_497 lookups per second**. This test repeatedly reads a small set of keys.
 The profile benchmark above draws from a million profiles.
 
 [All query timings](https://github.com/ZoneTree/ZoneTree.Sql/blob/main/docs/perf-query.md#full-results) · [Throughput by reader count](https://github.com/ZoneTree/ZoneTree.Sql/blob/main/docs/perf-query.md#concurrent-readers)
@@ -81,11 +80,11 @@ The profile benchmark above draws from a million profiles.
 
 ZoneTree.Sql processes rows in batches and can split a query across cores.
 It led on **all ten analytical queries**. Grouping 2_000_000 rows into ten
-buckets took **7.2 ms** in ZoneTree.Sql and **621.9 ms** in SQLite.
+buckets took **6.7 ms** in ZoneTree.Sql and **608.7 ms** in SQLite.
 
 <a class="zt-gallery-open" data-sql-chart="Parallel analytics">
   <img src="https://raw.githubusercontent.com/ZoneTree/ZoneTree.Sql/main/docs/images/readme-analytics.svg"
-    width="1060" height="554" loading="lazy" alt="ZoneTree.Sql led on ten analytical queries. Summed times for 22 TPC-H-derived queries gave speedups of 89.0× at SF1 and 103.6× at SF10."/>
+    width="1060" height="554" loading="lazy" alt="ZoneTree.Sql led on ten analytical queries. Summed times for 22 TPC-H-derived queries gave speedups of 90.1× at SF1 and 142.4× at SF10."/>
 </a>
 
 The TPC-H-derived suite grows from about 6 million line items at scale factor 1
@@ -94,11 +93,11 @@ each of the 22 queries.
 
 | Scale | ZoneTree.Sql | SQLite | Speedup |
 | --- | ---: | ---: | ---: |
-| SF1 | 908.0 ms | 80_848.2 ms | 89.0× |
-| SF10 | 12_673.7 ms | 1_313_263.7 ms | 103.6× |
+| SF1 | 897.0 ms | 80_848.2 ms | 90.1× |
+| SF10 | 9_225.0 ms | 1_313_263.7 ms | 142.4× |
 
 One query accounted for most of SQLite's time at each scale. Excluding Q7 at
-SF1 and Q8 at SF10 from both engines leaves **15.5×** and **23.5×** speedups.
+SF1 and Q8 at SF10 from both engines leaves **15.6×** and **32.3×** speedups.
 These project benchmarks have no official TPC-H score.
 
 [Analytics results](https://github.com/ZoneTree/ZoneTree.Sql/blob/main/docs/perf.md#analytics) · [All 22 queries at both scales](https://github.com/ZoneTree/ZoneTree.Sql/blob/main/docs/perf.md#tpc-h-derived-queries) · <a href="/docs/sql/query-execution/">How parallel queries work</a>

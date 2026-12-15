@@ -37,9 +37,9 @@ export function defineServerSpotlight() {
     <table class="zt-server-figures">
       <caption id="zt-server-caption">Loopback TCP on one 20-core host</caption>
       <tbody>
-        <tr><th scope="row">Four-table order lookup, median</th><td>24.11 µs</td></tr>
-        <tr><th scope="row">Employee lookups, 20 readers</th><td>1_195_724/s</td></tr>
-        <tr><th scope="row">SQL import, 3_919_015 rows</th><td>3.23 s</td></tr>
+        <tr><th scope="row">Four-table order lookup, median</th><td>22.20 µs</td></tr>
+        <tr><th scope="row">Employee lookups, 20 readers</th><td>1_333_203/s</td></tr>
+        <tr><th scope="row">SQL import, 3_919_015 rows</th><td>3.11 s</td></tr>
       </tbody>
     </table>
     <a class="zt-server-method" href="/docs/server/performance/"
