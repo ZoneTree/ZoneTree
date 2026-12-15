@@ -11,16 +11,16 @@ nav:
   title="ZoneTree.Sql.Server vs PostgreSQL and MySQL"
   titleTag="h1"
   titleId="server-performance-title"
-  subtitle="ZoneTree.Sql.Server had the lowest median latency in all 52 query comparisons, the highest throughput in all 18 reader tests and the fastest SQL dump imports on all three databases."/>
+  subtitle="ZoneTree.Sql.Server had the lowest median latency in 52 of 52 query comparisons, the highest throughput in 18 of 18 reader tests and the fastest SQL dump imports on 3 of 3 databases."/>
 
 <a class="zt-gallery-open" data-sql-chart="Server comparison">
   <img src="https://raw.githubusercontent.com/ZoneTree/ZoneTree.Sql.Server/main/docs/images/readme-overview.svg"
-    width="1060" height="428" alt="ZoneTree.Sql.Server completed a four-table order lookup in 30.78 µs, served 848_502 employee lookups per second with 20 readers and imported Employees in 3.20 seconds."/>
+    width="1060" height="428" alt="ZoneTree.Sql.Server completed a four-table order lookup in 24.11 µs, served 1_195_724 employee lookups per second with 20 readers and imported Employees in 3.23 seconds."/>
   <span><Icon name="tabler:arrows-maximize"/> Enlarge charts</span>
 </a>
 
-A four-table order lookup took **30.78 µs** over loopback TCP. Returning the
-highest salary for **300_024 employees** took **23.30 ms**. Both timings include
+A four-table order lookup took **24.11 µs** over loopback TCP. Returning the
+highest salary for **300_024 employees** took **20.49 ms**. Both timings include
 the round trip, query execution and reading the entire result.
 
 ## Query latency
@@ -34,34 +34,28 @@ every column of a film.
 
 <a class="zt-gallery-open" data-sql-chart="Prepared queries">
   <img src="https://raw.githubusercontent.com/ZoneTree/ZoneTree.Sql.Server/main/docs/images/readme-queries.svg"
-    width="1060" height="596" loading="lazy" alt="Prepared median speedups range from 1.06× for a film title lookup to 8.70× for peak salary per employee."/>
+    width="1060" height="596" loading="lazy" alt="Prepared median speedups against the faster of PostgreSQL and MySQL for each of the 24 core queries."/>
 </a>
-
-On the single-row film lookup, the gap to PostgreSQL was less than a microsecond.
-On the full salary report, ZoneTree.Sql.Server was **8.70× faster** than the
-next fastest engine.
 
 | Median time | ZoneTree.<wbr/>Sql.Server | PostgreSQL | MySQL |
 | --- | ---: | ---: | ---: |
-| Film title by ID | **10.57 µs** | 11.21 µs | 20.11 µs |
-| Four-table order details | **30.78 µs** | 66.37 µs | 61.06 µs |
-| Peak pay per employee | **23.30 ms** | 202.67 ms | 204.62 ms |
+| Film title by ID | **5.68 µs** | 16.20 µs | 20.68 µs |
+| Four-table order details | **24.11 µs** | 51.65 µs | 62.67 µs |
+| Peak pay per employee | **20.49 ms** | 203.86 ms | 202.22 ms |
 
-ZoneTree.Sql.Server also recorded the lowest **95th percentile latency in 49 of
-52 cases**. The three exceptions were prepared statements. PostgreSQL led on
-film titles by ID and orders in 2016. MySQL led on customer lookups by last name.
+ZoneTree.Sql.Server also recorded the lowest **95th percentile latency in 52 of
+52 cases**.
 
 [All median and p95 timings](https://github.com/ZoneTree/ZoneTree.Sql.Server/blob/main/docs/perf-query.md#full-results) · [Query definitions and inputs](https://github.com/ZoneTree/ZoneTree.Sql/blob/main/benchmarks/ZoneTree.Sql.Query/Queries.cs)
 
 ## Concurrent readers
 
-Employee lookups peaked at **894_796 queries per second with 16 readers**.
-The other two workloads peaked at 20 readers, with **716_104 film range queries**
-and **403_140 four-table order lookups** per second.
+With **20 readers**, ZoneTree.Sql.Server completed **1_195_724 employee lookups**,
+884_965 film range queries and 504_271 four-table order lookups per second.
 
 <a class="zt-gallery-open" data-sql-chart="Concurrent readers">
   <img src="https://raw.githubusercontent.com/ZoneTree/ZoneTree.Sql.Server/main/docs/images/server-readers.svg"
-    width="1060" height="478" loading="lazy" alt="ZoneTree.Sql.Server led at all six reader counts. At 20 readers the order lookup reached 403_140 queries per second versus 203_684 for PostgreSQL and 49_640 for MySQL."/>
+    width="1060" height="478" loading="lazy" alt="At 20 readers the order lookup reached 504_271 queries per second versus 211_728 for PostgreSQL and 50_678 for MySQL."/>
 </a>
 
 Each reader used its own TCP connection and prepared statement. After warming up,
@@ -72,23 +66,20 @@ IDs. The reported rate covers all readers from the first start to the last finis
 
 ## SQL dump imports
 
-ZoneTree.Sql.Server loaded **3_919_015 Employees rows in 3.20 seconds** with
-`ztsql`. PostgreSQL took 50.68 seconds with `psql` and MySQL took 54.91 seconds
+ZoneTree.Sql.Server loaded **3_919_015 Employees rows in 3.23 seconds** with
+`ztsql`. PostgreSQL took 47.20 seconds with `psql` and MySQL took 53.00 seconds
 with `mysql`. Timing included CLI startup, table creation, inserts, commit
 and secondary indexes.
 
 <a class="zt-gallery-open" data-sql-chart="SQL dump imports">
   <img src="https://raw.githubusercontent.com/ZoneTree/ZoneTree.Sql.Server/main/docs/images/server-imports.svg"
-    width="1060" height="394" loading="lazy" alt="ZoneTree.Sql.Server imported Sakila in 0.245 seconds, Northwind in 0.602 seconds and Employees in 3.200 seconds."/>
+    width="1060" height="394" loading="lazy" alt="ZoneTree.Sql.Server imported Sakila in 0.261 seconds, Northwind in 0.598 seconds and Employees in 3.227 seconds."/>
 </a>
 
 **Each dump has one `INSERT` per row.** Inside a transaction, `ztsql` streams
 consecutive single-line inserts for the server to execute in order. The other
 clients execute each statement individually. Multi-row inserts, PostgreSQL
 `COPY` and MySQL `LOAD DATA` are separate workloads.
-
-ZoneTree.Sql.Server used the fewest CPU seconds and added the least disk space
-in each import. PostgreSQL used the least peak memory, including the file cache.
 
 [Import time, CPU, peak memory and disk](https://github.com/ZoneTree/ZoneTree.Sql.Server/blob/main/docs/perf-imports.md#time-and-resources)
 
