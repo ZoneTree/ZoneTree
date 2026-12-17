@@ -204,6 +204,17 @@ public sealed class ZoneTreeOptions<TKey, TValue>
   public bool AllowUnsafeOptionValues { get; set; }
 
   /// <summary>
+  /// Skips the stored type name checks for keys, values, comparers and serializers
+  /// when opening a tree. Defaults to false. The database version is still checked.
+  /// </summary>
+  /// <remarks>
+  /// Use only when the new types preserve the stored byte formats, key equality
+  /// and ordering. The open records the current type names, so later opens check
+  /// against them without this option.
+  /// </remarks>
+  public bool SkipMetadataTypeValidation { get; set; }
+
+  /// <summary>
   /// The logger of the tree, which reports the errors and warnings of its background work.
   /// The default <see cref="ConsoleLogger"/> writes warnings and errors to the standard error stream.
   /// </summary>

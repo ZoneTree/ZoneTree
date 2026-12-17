@@ -281,6 +281,7 @@ public sealed class MvccZoneTree<TKey, TValue> :
       BPlusTreeNodeSize = options.BPlusTreeNodeSize,
       BPlusTreeLeafSize = options.BPlusTreeLeafSize,
       AllowUnsafeOptionValues = options.AllowUnsafeOptionValues,
+      SkipMetadataTypeValidation = options.SkipMetadataTypeValidation,
       Logger = options.Logger,
       WriteAheadLogProvider = options.WriteAheadLogProvider,
       RandomAccessDeviceManager = options.RandomAccessDeviceManager,
@@ -343,25 +344,25 @@ public sealed class MvccZoneTree<TKey, TValue> :
   /// </summary>
   void ValidateSchema(ZoneTreeOptions<TKey, TValue> options)
   {
-    ValidateSchemaType(ComparerSchemaVersion, "comparer", options.Comparer);
-    ValidateSchemaType(KeySerializerSchemaVersion, "key serializer", options.KeySerializer);
-    ValidateSchemaType(ValueSerializerSchemaVersion, "value serializer", options.ValueSerializer);
+    var skipValidation = options.SkipMetadataTypeValidation;
+    ValidateSchemaType(ComparerSchemaVersion, "comparer", options.Comparer, skipValidation);
+    ValidateSchemaType(KeySerializerSchemaVersion, "key serializer", options.KeySerializer, skipValidation);
+    ValidateSchemaType(ValueSerializerSchemaVersion, "value serializer", options.ValueSerializer, skipValidation);
   }
 
-  void ValidateSchemaType(long version, string component, object instance)
+  void ValidateSchemaType(long version, string component, object instance, bool skipValidation)
   {
     var typeName = instance.GetType().SimplifiedFullName();
     var hash = HashTypeName(typeName);
     var stored = StoredSchema[version];
-    if (stored == null)
-    {
-      Storage.Upsert(
-          new VersionedKey<TKey>(VersionedKeyKind.Clock, default, version),
-          VersionedValue<TValue>.FromSystem(hash));
+    if (stored == hash)
       return;
-    }
-    if (stored.Value != hash)
+    if (stored.HasValue && !skipValidation)
       throw new TransactionalTreeSchemaMismatchException(component, typeName);
+    // Record the current type, missing or skipped, so later opens validate against it.
+    Storage.Upsert(
+        new VersionedKey<TKey>(VersionedKeyKind.Clock, default, version),
+        VersionedValue<TValue>.FromSystem(hash));
   }
 
   /// <summary>

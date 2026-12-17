@@ -225,12 +225,7 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
   {
     if (MutableSegment != null)
       ZoneTreeMeta.MutableSegment = MutableSegment.SegmentId;
-    ZoneTreeMeta.ComparerType = Options.Comparer.GetType().SimplifiedFullName();
     ZoneTreeMeta.KeyHasherType = Options.KeyHasher?.GetType().SimplifiedFullName();
-    ZoneTreeMeta.KeyType = typeof(TKey).SimplifiedFullName();
-    ZoneTreeMeta.ValueType = typeof(TValue).SimplifiedFullName();
-    ZoneTreeMeta.KeySerializerType = Options.KeySerializer.GetType().SimplifiedFullName();
-    ZoneTreeMeta.ValueSerializerType = Options.ValueSerializer.GetType().SimplifiedFullName();
     ZoneTreeMeta.DiskSegment = DiskSegment.SegmentId;
     ZoneTreeMeta.ReadOnlySegments = ReadOnlySegmentQueue.Select(x => x.SegmentId).ToArray();
     ZoneTreeMeta.BottomSegments = BottomSegmentQueue.Select(x => x.SegmentId).ToArray();
@@ -540,6 +535,7 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
       BPlusTreeNodeSize = options.BPlusTreeNodeSize,
       Comparer = options.Comparer,
       AllowUnsafeOptionValues = options.AllowUnsafeOptionValues,
+      SkipMetadataTypeValidation = options.SkipMetadataTypeValidation,
       DiskSegmentMaxItemCount = options.DiskSegmentMaxItemCount,
       DiskSegmentOptions = clonesDiskSegmentOptions,
       EnableSingleSegmentGarbageCollection = options.EnableSingleSegmentGarbageCollection,

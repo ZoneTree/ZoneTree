@@ -182,6 +182,45 @@ public sealed class ClusterSchemaTests
   }
 
   [Test]
+  public async Task CoordinatedColumnCanSkipSerializerTypeValidationForTheSameEncoding()
+  {
+    const string id = "test.byte";
+    using (var cluster = Factory.CreateInProcess(Options(
+        new ClusterEncodingRegistry().AddSerializer(id, 1, new ByteSerializer()))))
+    {
+      var domain = await cluster.Schema.CreateDomainAsync("accounts");
+      var flags = await cluster.Schema.CreateColumnAsync("accounts",
+          new CoordinatedColumnDefinition<int, byte>("flags") { ValueSerializerId = id });
+      using var transaction = domain.BeginTransaction();
+      transaction.GetColumn(flags).Upsert(1, 42);
+      transaction.Commit();
+    }
+
+    var replacement = new ClusterEncodingRegistry().AddSerializer(id, 1, new StructSerializer<byte>());
+    using (var cluster = Factory.OpenInProcess(Options(replacement)))
+      Assert.Throws<TransactionalTreeSchemaMismatchException>(() =>
+          cluster.GetDomain("accounts").GetColumn<int, byte>("flags"));
+
+    using (var reopened = Factory.OpenInProcess(Options(replacement)))
+    {
+      var column = await reopened.Schema.GetOrCreateColumnAsync("accounts",
+          new CoordinatedColumnDefinition<int, byte>("flags")
+          {
+            ValueSerializerId = id,
+            ConfigureStorage = factory => factory.Configure(o => o.SkipMetadataTypeValidation = true)
+          });
+      Assert.That(column.TryGet(1, out var value), Is.True);
+      Assert.That(value, Is.EqualTo(42));
+    }
+
+    // The skipped open recorded the replacement, so a plain open accepts it.
+    using var recorded = Factory.OpenInProcess(Options(replacement));
+    Assert.That(recorded.GetDomain("accounts").GetColumn<int, byte>("flags")
+        .TryGet(1, out var recordedValue), Is.True);
+    Assert.That(recordedValue, Is.EqualTo(42));
+  }
+
+  [Test]
   public void BuiltInEncodingsCannotBeReplacedAndTypesWithoutOneNeedAnId()
   {
     var encodings = new ClusterEncodingRegistry();

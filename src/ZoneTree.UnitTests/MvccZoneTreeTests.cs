@@ -1121,6 +1121,25 @@ public sealed class MvccZoneTreeTests
   }
 
   [Test]
+  public void SkippingTypeValidationAllowsACompatibleSerializerAndRecordsIt()
+  {
+    using (var tree = CreateFactory().SetValueSerializer(new FailingValueSerializer())
+        .Configure(o => o.SkipMetadataTypeValidation = true).CreateTransactional())
+      Write(tree, (1, 10));
+
+    ZoneTreeFactory<int, int> WithReplacement() =>
+        CreateFactory().SetValueSerializer(new StructSerializer<int>());
+
+    Assert.Throws<TransactionalTreeSchemaMismatchException>(() => WithReplacement().OpenTransactional().Dispose());
+    using (var tree = WithReplacement().Configure(o => o.SkipMetadataTypeValidation = true).OpenTransactional())
+      Assert.That(ReadCommitted(tree, 1), Is.EqualTo(10));
+    using (var tree = WithReplacement().OpenTransactional())
+      Assert.That(ReadCommitted(tree, 1), Is.EqualTo(10));
+    Assert.Throws<TransactionalTreeSchemaMismatchException>(() => CreateFactory()
+        .SetValueSerializer(new FailingValueSerializer()).OpenTransactional().Dispose());
+  }
+
+  [Test]
   public void OptionsForUserRecordsAreRejected()
   {
     var filterFactory = Assert.Throws<InvalidOptionValueException>(() => CreateFactory()

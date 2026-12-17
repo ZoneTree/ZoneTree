@@ -306,19 +306,26 @@ public sealed class ZoneTreeMetaWal<TKey, TValue> : IDisposable
     lock (SyncRoot)
       CompletePendingMetadataSave();
     string productVersion = ZoneTreeInfo.ProductVersion.ToString();
+    // The type names come from the options, so a tree opened with renamed types
+    // (SkipMetadataTypeValidation) saves the new names.
+    var keyType = typeof(TKey).SimplifiedFullName();
+    var valueType = typeof(TValue).SimplifiedFullName();
+    var comparerType = Options.Comparer.GetType().SimplifiedFullName();
+    var keySerializerType = Options.KeySerializer.GetType().SimplifiedFullName();
+    var valueSerializerType = Options.ValueSerializer.GetType().SimplifiedFullName();
     var newZoneTreeMeta = new ZoneTreeMeta
     {
       Version = productVersion,
       DbVersion = zoneTreeMeta.DbVersion,
-      KeyType = zoneTreeMeta.KeyType,
-      ValueType = zoneTreeMeta.ValueType,
-      ComparerType = zoneTreeMeta.ComparerType,
+      KeyType = keyType,
+      ValueType = valueType,
+      ComparerType = comparerType,
       KeyHasherType = Options.KeyHasher?.GetType().SimplifiedFullName(),
       DiskSegment = diskSegment,
       ReadOnlySegments = readOnlySegments,
       MutableSegment = mutableSegment,
-      KeySerializerType = zoneTreeMeta.KeySerializerType,
-      ValueSerializerType = zoneTreeMeta.ValueSerializerType,
+      KeySerializerType = keySerializerType,
+      ValueSerializerType = valueSerializerType,
       WriteAheadLogOptions = Options.WriteAheadLogOptions,
       DiskSegmentOptions = Options.DiskSegmentOptions,
       MutableSegmentMaxItemCount = Options.MutableSegmentMaxItemCount,
@@ -370,6 +377,11 @@ public sealed class ZoneTreeMetaWal<TKey, TValue> : IDisposable
         // The durable snapshot includes these records; clearing needs no fsync.
         ClearContent();
         zoneTreeMeta.Version = productVersion;
+        zoneTreeMeta.KeyType = keyType;
+        zoneTreeMeta.ValueType = valueType;
+        zoneTreeMeta.ComparerType = comparerType;
+        zoneTreeMeta.KeySerializerType = keySerializerType;
+        zoneTreeMeta.ValueSerializerType = valueSerializerType;
         zoneTreeMeta.MutableSegment = mutableSegment;
         zoneTreeMeta.DiskSegment = diskSegment;
         zoneTreeMeta.ReadOnlySegments = readOnlySegments;
