@@ -141,7 +141,19 @@ Changing a serializer's output changes what WAL recovery, disk reads, and backup
 
 ## Metadata validation and compatibility
 
-The loader checks the persisted key type, value type, comparer type, key-serializer type, and value-serializer type. Metadata also records the configured hasher type and Bloom density, but those are not the same persisted-format checks.
+By default, the loader checks the stored .NET type names of the key, value, comparer, and both serializers. Metadata also records the configured hasher type and Bloom density, which can change across opens.
+
+Suppose you renamed `UserProfileSerializer` to `ProfileSerializer` and kept its byte format. You can reopen the existing tree with the renamed serializer.
+
+```csharp
+using var tree = new ZoneTreeFactory<int, Profile?>()
+    .SetDataDirectory("data/custom-profile-example")
+    .SetValueSerializer(new ProfileSerializer())
+    .Configure(options => options.SkipMetadataTypeValidation = true)
+    .Open();
+```
+
+`SkipMetadataTypeValidation` skips **all five type name checks**. It also covers the comparer and serializer checks in transactional trees. Verify that both serializers preserve the stored byte formats and that key equality and ordering stay the same. ZoneTree still checks the database format version. The open records the current type names, so later opens check against them and need the option no longer.
 
 <AlertBox
   class="zt-guide-callout"

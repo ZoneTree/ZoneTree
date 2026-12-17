@@ -52,6 +52,9 @@ public sealed class ZoneTreeLoader<TKey, TValue>
     if (dbVersion == null || dbVersion < ZoneTreeInfo.MinimumDbVersion)
       throw new ExistingDatabaseVersionIsNotCompatibleException(dbVersion, ZoneTreeInfo.ProductVersion);
 
+    if (Options.SkipMetadataTypeValidation)
+      return;
+
     if (!string.Equals(
         ZoneTreeMeta.KeyType,
         typeof(TKey).SimplifiedFullName(),

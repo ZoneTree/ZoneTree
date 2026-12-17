@@ -1,5 +1,7 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using ZoneTree.Core;
+using ZoneTree.Exceptions;
 using ZoneTree.Hashers;
 using ZoneTree.Options;
 using ZoneTree.WAL;
@@ -8,6 +10,57 @@ namespace ZoneTree.UnitTests;
 
 public sealed class ZoneTreeMetaOptionsTests
 {
+  [TestCase(nameof(ZoneTreeMeta.KeyType), typeof(TreeKeyTypeMismatchException))]
+  [TestCase(nameof(ZoneTreeMeta.ValueType), typeof(TreeValueTypeMismatchException))]
+  [TestCase(nameof(ZoneTreeMeta.ComparerType), typeof(TreeComparerMismatchException))]
+  [TestCase(nameof(ZoneTreeMeta.KeySerializerType), typeof(TreeKeySerializerTypeMismatchException))]
+  [TestCase(nameof(ZoneTreeMeta.ValueSerializerType), typeof(TreeValueSerializerTypeMismatchException))]
+  public void SkippingTypeValidationSavesTheCurrentTypeNames(string field, Type mismatch)
+  {
+    var dataPath = CreateDataPath();
+    ZoneTreeFactory<int, int> Factory() => new ZoneTreeFactory<int, int>().SetDataDirectory(dataPath);
+    try
+    {
+      using (var tree = Factory().Create())
+      {
+        tree.Upsert(1, 10);
+        tree.Maintenance.MoveMutableSegmentForward();
+        tree.Maintenance.StartMergeOperation().Join();
+        tree.Upsert(2, 20);
+      }
+
+      // Simulate a rename without changing the bytes in the disk segment or WAL.
+      var path = Path.Combine(dataPath, "0.json");
+      var metadata = JsonNode.Parse(File.ReadAllText(path));
+      metadata[field] = "OldNamespace.OldName";
+      File.WriteAllText(path, metadata.ToJsonString());
+
+      Assert.Throws(mismatch, () => Factory().Open().Dispose());
+      string current;
+      using (var tree = Factory().Configure(o => o.SkipMetadataTypeValidation = true).OpenOrCreate())
+      {
+        Assert.That(tree.Maintenance.CloneOptions().SkipMetadataTypeValidation, Is.True);
+        Assert.That(tree.TryGet(1, out var first), Is.True);
+        Assert.That(first, Is.EqualTo(10));
+        Assert.That(tree.TryGet(2, out var second), Is.True);
+        Assert.That(second, Is.EqualTo(20));
+        // The open saved the metadata with the current names.
+        current = (string)JsonNode.Parse(File.ReadAllText(path))[field];
+        Assert.That(current, Is.Not.EqualTo("OldNamespace.OldName"));
+      }
+      Assert.That((string)JsonNode.Parse(File.ReadAllText(path))[field], Is.EqualTo(current));
+      using (var tree = Factory().OpenOrCreate())
+      {
+        Assert.That(tree.TryGet(1, out var first), Is.True);
+        Assert.That(first, Is.EqualTo(10));
+      }
+    }
+    finally
+    {
+      DeleteDataPath(dataPath);
+    }
+  }
+
   [Test]
   public void MetadataWithoutHasherAndBloomOptionsUsesDefaults()
   {

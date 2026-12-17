@@ -123,6 +123,8 @@ public sealed class DbVersionTests
       var exception = Assert.Throws<ExistingDatabaseVersionIsNotCompatibleException>(
           () => CreateFactory(dataPath).OpenOrCreate().Dispose());
       Assert.That(exception.Message, Does.Contain("EnableZstdMigration()"));
+      Assert.Throws<ExistingDatabaseVersionIsNotCompatibleException>(() => CreateFactory(dataPath)
+          .Configure(o => o.SkipMetadataTypeValidation = true).Open().Dispose());
       Assert.That(ReadDbVersion(dataPath), Is.EqualTo(dbVersion));
     }
     finally
