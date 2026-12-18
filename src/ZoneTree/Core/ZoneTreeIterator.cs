@@ -26,17 +26,25 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
   ISeekableIterator<TKey, TValue> SingleIterator;
 
   /// <summary>
-  /// The single iterator when it reads a disk segment. The sealed type makes its
-  /// calls direct, and it reads a record with one check of its buffer.
-  /// </summary>
-  PrefetchingSeekableIterator<TKey, TValue> SingleDiskIterator;
-
-  /// <summary>
-  /// The single iterator when its records lie in arrays, which give the runs of
-  /// <see cref="PeekRun"/>: a disk segment's buffer, the copies of the mutable
-  /// segment's leaves, or the leaves and arrays of read-only memory segments.
+  /// The single iterator when its records lie in arrays: a disk segment's buffer, the
+  /// copies of the mutable segment's leaves, or the leaves and arrays of read-only memory
+  /// segments. Its records are read through runs of the arrays.
   /// </summary>
   IBufferedSeekableIterator<TKey, TValue> SingleBufferedIterator;
+
+  // The run of the single iterator's records that the reads go through: the records from
+  // RunIndex to RunEnd, exclusive, one step a record in the direction of the iteration.
+  // The single iterator stays on RunStart, the first of them, and moves past the records
+  // read when the run closes. The keys are null when no run is open.
+  TKey[] RunKeys;
+
+  TValue[] RunValues;
+
+  int RunStart;
+
+  int RunIndex;
+
+  int RunEnd;
 
   bool SingleIteratorHasCurrent;
 
@@ -316,31 +324,39 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
     SingleIterator = Heap.Count == 1
         ? SeekableIterators[Heap.Min.SegmentIndex]
         : null;
-    SingleDiskIterator = SingleIterator as PrefetchingSeekableIterator<TKey, TValue>;
     SingleBufferedIterator = SingleIterator as IBufferedSeekableIterator<TKey, TValue>;
     SingleIteratorHasCurrent = SingleIterator != null;
     SingleIteratorChecksPrev = checksPrev;
+    DiscardRun();
   }
 
   bool NextSingleIterator()
   {
     // A settled tree commonly has only one nonempty segment. Its iterator
     // already produces ordered, distinct keys, so no heap update is needed.
-    // Read the next entry only on demand, avoiding an unused prefetch at the
-    // end of a limited scan.
-    var iterator = SingleIterator;
-    var diskIterator = SingleDiskIterator;
-    while (SingleIteratorHasCurrent)
+    // Its records are read from runs of its arrays, without a call per record.
+    // The iterator moves on only when a run closes, and a run opens only when
+    // its first record is read, so a limited scan reads nothing past its end.
+    var step = IsReverseIterator ? -1 : 1;
+    while (true)
     {
       TKey key;
       TValue value;
-      if (diskIterator != null)
+      if (RunIndex != RunEnd)
       {
-        diskIterator.ReadCurrent(out key, out value);
-        SingleIteratorHasCurrent = IsReverseIterator ? diskIterator.Prev() : diskIterator.Next();
+        key = RunKeys[RunIndex];
+        value = RunValues[RunIndex];
+        RunIndex += step;
       }
       else
       {
+        if (RunKeys != null)
+          CloseRun();
+        if (!SingleIteratorHasCurrent)
+          break;
+        if (OpenRun())
+          continue;
+        var iterator = SingleIterator;
         key = iterator.CurrentKey;
         value = iterator.CurrentValue;
         SingleIteratorHasCurrent = IsReverseIterator ? iterator.Prev() : iterator.Next();
@@ -362,6 +378,46 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
     }
     HasCurrent = false;
     return false;
+  }
+
+  /// <summary>
+  /// Opens a run at the single iterator's record when the iterator has arrays.
+  /// </summary>
+  bool OpenRun()
+  {
+    var bufferedIterator = SingleBufferedIterator;
+    if (bufferedIterator == null)
+      return false;
+    var length = bufferedIterator.PeekBuffer(IsReverseIterator, out RunKeys, out RunValues, out RunStart);
+    RunIndex = RunStart;
+    RunEnd = IsReverseIterator ? RunStart - length : RunStart + length;
+    return true;
+  }
+
+  /// <summary>
+  /// Closes the run: the single iterator moves past the records read from it.
+  /// </summary>
+  void CloseRun()
+  {
+    var read = IsReverseIterator ? RunStart - RunIndex : RunIndex - RunStart;
+    DiscardRun();
+    var iterator = SingleIterator;
+    // The tree's disposal released the segments.
+    if (read == 0 || iterator == null)
+      return;
+    if (read > 1)
+      SingleBufferedIterator.SkipInBuffer(IsReverseIterator ? 1 - read : read - 1);
+    SingleIteratorHasCurrent = IsReverseIterator ? iterator.Prev() : iterator.Next();
+  }
+
+  /// <summary>
+  /// Forgets the run without moving the single iterator, which a seek or a refresh replaces.
+  /// </summary>
+  void DiscardRun()
+  {
+    RunKeys = null;
+    RunValues = null;
+    RunStart = RunIndex = RunEnd = 0;
   }
 
   /// <summary>
@@ -397,17 +453,39 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
           return PeekHeapRun(out keys, out values, out index);
       }
       // The first record after a refresh can repeat the previous key, so Next reads it.
-      else if (SingleIteratorHasCurrent && !(SingleIteratorChecksPrev && HasPrev))
+      else if (!(SingleIteratorChecksPrev && HasPrev))
       {
-        var bufferedIterator = SingleBufferedIterator;
-        if (bufferedIterator != null)
-          return bufferedIterator.PeekBuffer(IsReverseIterator, out keys, out values, out index);
+        return PeekSingleRun(out keys, out values, out index);
       }
     }
     keys = null;
     values = null;
     index = 0;
     return 0;
+  }
+
+  /// <summary>
+  /// Returns the rest of the open run of the single iterator, or opens one at its record.
+  /// </summary>
+  [MethodImpl(MethodImplOptions.NoInlining)]
+  int PeekSingleRun(out TKey[] keys, out TValue[] values, out int index)
+  {
+    if (RunIndex == RunEnd)
+    {
+      if (RunKeys != null)
+        CloseRun();
+      if (!SingleIteratorHasCurrent || !OpenRun())
+      {
+        keys = null;
+        values = null;
+        index = 0;
+        return 0;
+      }
+    }
+    keys = RunKeys;
+    values = RunValues;
+    index = RunIndex;
+    return IsReverseIterator ? RunIndex - RunEnd : RunEnd - RunIndex;
   }
 
   /// <summary>
@@ -491,13 +569,16 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
   /// </summary>
   internal void SkipRun(int count)
   {
-    var iterator = SingleIterator;
     TKey key;
     TValue value;
-    if (iterator != null)
+    if (SingleIterator != null)
     {
-      ReadLastOfRun(iterator, count, out key, out value);
-      SingleIteratorHasCurrent = IsReverseIterator ? iterator.Prev() : iterator.Next();
+      // The records are those of the open run. The iterator moves past them when it closes.
+      var step = IsReverseIterator ? -1 : 1;
+      var last = RunIndex + (count - 1) * step;
+      key = RunKeys[last];
+      value = RunValues[last];
+      RunIndex = last + step;
       SingleIteratorChecksPrev = false;
     }
     else
@@ -544,8 +625,8 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
     IsHeapFilled = false;
     Heap = null;
     SingleIterator = null;
-    SingleDiskIterator = null;
     SingleBufferedIterator = null;
+    DiscardRun();
     SingleIteratorHasCurrent = false;
     DetachFromDiskSegments();
     SeekableIterators = null;

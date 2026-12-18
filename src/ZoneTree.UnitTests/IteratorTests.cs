@@ -833,21 +833,28 @@ public sealed class IteratorTests
 
   /// <summary>
   /// Reads the iterator through its runs, a random part of each, and through Next when it
-  /// has none. Checks each record against the expected records, and returns the keys read.
+  /// has none, or at random when <paramref name="mixesNext"/> is true. Checks each record
+  /// against the expected records, and returns the keys read.
   /// </summary>
   static List<int> ReadThroughRuns(
       ZoneTreeIterator<int, int> iterator,
       bool reverse,
       IDictionary<int, int> expected,
       Random random,
-      out int readFromRuns)
+      out int readFromRuns,
+      bool mixesNext = false)
   {
     var step = reverse ? -1 : 1;
     var actual = new List<int>();
     readFromRuns = 0;
     while (true)
     {
-      var length = iterator.PeekRun(out var keys, out var values, out var index);
+      int[] keys = null;
+      int[] values = null;
+      var index = 0;
+      var length = mixesNext && random.Next(3) == 0
+          ? 0
+          : iterator.PeekRun(out keys, out values, out index);
       if (length == 0)
       {
         if (!iterator.Next())
@@ -885,7 +892,8 @@ public sealed class IteratorTests
   }
 
   [Test]
-  public void ScansOfOneMemorySegmentAloneReadRuns([Values] bool reverse, [Values] bool isFrozen)
+  public void ScansOfOneMemorySegmentAloneReadRuns(
+      [Values] bool reverse, [Values] bool isFrozen, [Values] bool mixesNext)
   {
     using var zoneTree = CreateFactory(new InMemoryFileStreamProvider(), "memory-segment-runs")
         .ConfigureWriteAheadLogOptions(options => options.Mode = WriteAheadLogMode.None)
@@ -910,16 +918,17 @@ public sealed class IteratorTests
     using var iterator = (ZoneTreeIterator<int, int>)(reverse
         ? zoneTree.CreateReverseIterator()
         : zoneTree.CreateIterator());
-    var actual = ReadThroughRuns(iterator, reverse, expected, new Random(3), out var readFromRuns);
+    var actual = ReadThroughRuns(iterator, reverse, expected, new Random(3), out var readFromRuns, mixesNext);
     Assert.That(actual, Is.EqualTo(expectedKeys));
     // The first read fills the heap, and the records after it come through runs,
-    // which span several leaves in each direction.
-    Assert.That(readFromRuns, Is.EqualTo(expectedKeys.Count - 1));
+    // which span several leaves in each direction. Next reads from the same runs.
+    if (!mixesNext)
+      Assert.That(readFromRuns, Is.EqualTo(expectedKeys.Count - 1));
   }
 
   [Test]
   public void ScansSpanningDiskAndMemoryReadRunsAcrossSegments(
-      [Values] bool reverse, [Values] bool hasReadOnlySegment)
+      [Values] bool reverse, [Values] bool hasReadOnlySegment, [Values] bool mixesNext)
   {
     using var zoneTree = CreateFactory(new InMemoryFileStreamProvider(), "disk-and-memory-runs")
         .ConfigureWriteAheadLogOptions(options => options.Mode = WriteAheadLogMode.None)
@@ -958,9 +967,10 @@ public sealed class IteratorTests
     using var iterator = (ZoneTreeIterator<int, int>)(reverse
         ? zoneTree.CreateReverseIterator()
         : zoneTree.CreateIterator());
-    var actual = ReadThroughRuns(iterator, reverse, expected, new Random(5), out var readFromRuns);
+    var actual = ReadThroughRuns(iterator, reverse, expected, new Random(5), out var readFromRuns, mixesNext);
     Assert.That(actual, Is.EqualTo(expectedKeys));
-    Assert.That(readFromRuns, Is.GreaterThan(expectedKeys.Count / 2), "the merge reads most records through runs");
+    if (!mixesNext)
+      Assert.That(readFromRuns, Is.GreaterThan(expectedKeys.Count / 2), "the merge reads most records through runs");
   }
 
   [Test]
