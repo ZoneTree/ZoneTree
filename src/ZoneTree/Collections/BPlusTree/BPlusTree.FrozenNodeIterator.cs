@@ -14,6 +14,11 @@ public sealed partial class BPlusTree<TKey, TValue>
 
     public bool HasCurrent => CurrentIndex >= 0 && CurrentIndex < Node.Length;
 
+    /// <summary>
+    /// The index of the current record in the leaf's keys and values.
+    /// </summary>
+    public int Position => CurrentIndex;
+
     int CurrentIndex = -1;
 
     public FrozenNodeIterator(LeafNode leafNode)
@@ -55,6 +60,15 @@ public sealed partial class BPlusTree<TKey, TValue>
         return false;
       --CurrentIndex;
       return CurrentIndex >= 0;
+    }
+
+    /// <summary>
+    /// Moves by the offset within the leaf.
+    /// The caller keeps the position on a record of the leaf.
+    /// </summary>
+    public void Skip(int offset)
+    {
+      CurrentIndex += offset;
     }
 
     public void SeekBegin()

@@ -16,15 +16,16 @@ public sealed class ReadOnlySegment<TKey, TValue> : IReadOnlySegment<TKey, TValu
 
   readonly ZoneTreeOptions<TKey, TValue> Options;
 
-  readonly IReadOnlyList<TKey> SortedKeys;
+  // Arrays, which the iterators hand out as runs.
+  readonly TKey[] SortedKeys;
 
-  readonly IReadOnlyList<TValue> SortedValues;
+  readonly TValue[] SortedValues;
 
   readonly IRefComparer<TKey> Comparer;
 
   readonly IWriteAheadLog<TKey, TValue> WriteAheadLog;
 
-  public long Length => SortedKeys.Count;
+  public long Length => SortedKeys.Length;
 
   public bool IsFullyFrozen => true;
 
@@ -43,8 +44,9 @@ public sealed class ReadOnlySegment<TKey, TValue> : IReadOnlySegment<TKey, TValu
     SegmentId = segmentId;
     Options = options;
     Comparer = options.Comparer;
-    SortedKeys = sortedKeys;
-    SortedValues = sortedValues;
+    // The loader passes the arrays of its sort.
+    SortedKeys = sortedKeys as TKey[] ?? sortedKeys.ToArray();
+    SortedValues = sortedValues as TValue[] ?? sortedValues.ToArray();
     WriteAheadLog = options.WriteAheadLogProvider.GetWal<TKey, TValue>(
         SegmentId,
         ZoneTree<TKey, TValue>.SegmentWalCategory);
@@ -53,7 +55,7 @@ public sealed class ReadOnlySegment<TKey, TValue> : IReadOnlySegment<TKey, TValu
   public bool TryGet(in TKey key, out TValue value, ref KeyHashProvider<TKey> keyHashProvider)
   {
     int index = BinarySearchAlgorithms
-        .BinarySearch(SortedKeys, 0, SortedKeys.Count - 1, Comparer, in key);
+        .BinarySearch(SortedKeys, 0, SortedKeys.Length - 1, Comparer, in key);
     if (index < 0)
     {
       value = default;
@@ -66,7 +68,7 @@ public sealed class ReadOnlySegment<TKey, TValue> : IReadOnlySegment<TKey, TValu
   public bool ContainsKey(in TKey key, ref KeyHashProvider<TKey> keyHashProvider)
   {
     int index = BinarySearchAlgorithms
-        .BinarySearch(SortedKeys, 0, SortedKeys.Count - 1, Comparer, in key);
+        .BinarySearch(SortedKeys, 0, SortedKeys.Length - 1, Comparer, in key);
     return index >= 0;
   }
 
@@ -93,7 +95,7 @@ public sealed class ReadOnlySegment<TKey, TValue> : IReadOnlySegment<TKey, TValu
 
   public ISeekableIterator<TKey, TValue> GetSeekableIterator(bool contributeToTheBlockCache)
   {
-    return new SeekableIterator<TKey, TValue>(this, contributeToTheBlockCache);
+    return new ArraySeekableIterator<TKey, TValue>(SortedKeys, SortedValues, Comparer);
   }
 
   /// <summary>
@@ -103,7 +105,7 @@ public sealed class ReadOnlySegment<TKey, TValue> : IReadOnlySegment<TKey, TValu
   /// <returns>-1 or a valid position</returns>
   public long GetLastSmallerOrEqualPosition(in TKey key) =>
       BinarySearchAlgorithms
-          .LastSmallerOrEqualPosition(SortedKeys, 0, SortedKeys.Count - 1, Comparer, in key);
+          .LastSmallerOrEqualPosition(SortedKeys, 0, SortedKeys.Length - 1, Comparer, in key);
 
   /// <summary>
   /// Finds the position of element that is greater or equal than key.
@@ -112,7 +114,7 @@ public sealed class ReadOnlySegment<TKey, TValue> : IReadOnlySegment<TKey, TValu
   /// <returns>The length of the segment or a valid position</returns>
   public long GetFirstGreaterOrEqualPosition(in TKey key) =>
       BinarySearchAlgorithms
-          .FirstGreaterOrEqualPosition(SortedKeys, 0, SortedKeys.Count - 1, Comparer, in key);
+          .FirstGreaterOrEqualPosition(SortedKeys, 0, SortedKeys.Length - 1, Comparer, in key);
 
   public void ReleaseResources()
   {

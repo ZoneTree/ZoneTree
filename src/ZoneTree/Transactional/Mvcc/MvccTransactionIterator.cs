@@ -35,9 +35,10 @@ namespace ZoneTree.Transactional.Mvcc;
 /// <para>
 /// The iterator reads the records that the storage iterator returns next from one
 /// segment directly, as a run, instead of a call per record: from a disk segment's
-/// buffer or a copy of a leaf of the mutable segment, all of them when the storage
-/// iterator reads that segment alone, and those before the next records of the other
-/// segments when it merges several. The storage iterator moves past them when the run
+/// buffer, a copy of a leaf of the mutable segment, or the leaves and arrays of
+/// read-only memory segments, all of them when the storage iterator reads that
+/// segment alone, and those before the next records of the other segments when it
+/// merges several. The storage iterator moves past them when the run
 /// ends, before any other call of it.
 /// </para>
 /// </remarks>

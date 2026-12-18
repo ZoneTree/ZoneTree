@@ -32,10 +32,11 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
   PrefetchingSeekableIterator<TKey, TValue> SingleDiskIterator;
 
   /// <summary>
-  /// The single iterator when it reads a B+tree that writers may change, as the
-  /// mutable segment's. Its copies of the leaves give the runs of <see cref="PeekRun"/>.
+  /// The single iterator when its records lie in arrays, which give the runs of
+  /// <see cref="PeekRun"/>: a disk segment's buffer, the copies of the mutable
+  /// segment's leaves, or the leaves and arrays of read-only memory segments.
   /// </summary>
-  BPlusTreeSeekableIterator<TKey, TValue> SingleTreeIterator;
+  IBufferedSeekableIterator<TKey, TValue> SingleBufferedIterator;
 
   bool SingleIteratorHasCurrent;
 
@@ -316,7 +317,7 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
         ? SeekableIterators[Heap.Min.SegmentIndex]
         : null;
     SingleDiskIterator = SingleIterator as PrefetchingSeekableIterator<TKey, TValue>;
-    SingleTreeIterator = SingleIterator as BPlusTreeSeekableIterator<TKey, TValue>;
+    SingleBufferedIterator = SingleIterator as IBufferedSeekableIterator<TKey, TValue>;
     SingleIteratorHasCurrent = SingleIterator != null;
     SingleIteratorChecksPrev = checksPrev;
   }
@@ -371,7 +372,8 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
   /// <summary>
   /// Returns the run of records that <see cref="Next"/> reads next from the buffer of one
   /// segment, so a caller reads them from the arrays without a call per record: a disk
-  /// segment's buffer, or the copy of a leaf of the mutable segment. When the iterator reads
+  /// segment's buffer, a copy of a leaf of the mutable segment, or the leaves and arrays of
+  /// read-only memory segments, which hold their records in place. When the iterator reads
   /// a single segment, the run holds its buffered records; when it merges several, the
   /// buffered records of the segment it reads next that come before the next records of the
   /// others. Forward, the records from <paramref name="index"/> up; in reverse, from it down.
@@ -397,12 +399,9 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
       // The first record after a refresh can repeat the previous key, so Next reads it.
       else if (SingleIteratorHasCurrent && !(SingleIteratorChecksPrev && HasPrev))
       {
-        var diskIterator = SingleDiskIterator;
-        if (diskIterator != null)
-          return diskIterator.PeekBuffer(IsReverseIterator, out keys, out values, out index);
-        var treeIterator = SingleTreeIterator;
-        if (treeIterator != null)
-          return treeIterator.PeekBuffer(IsReverseIterator, out keys, out values, out index);
+        var bufferedIterator = SingleBufferedIterator;
+        if (bufferedIterator != null)
+          return bufferedIterator.PeekBuffer(IsReverseIterator, out keys, out values, out index);
       }
     }
     keys = null;
@@ -437,10 +436,8 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
   int PeekSegmentBuffer(
       ISeekableIterator<TKey, TValue> iterator, out TKey[] keys, out TValue[] values, out int index)
   {
-    if (iterator is PrefetchingSeekableIterator<TKey, TValue> diskIterator)
-      return diskIterator.PeekBuffer(IsReverseIterator, out keys, out values, out index);
-    if (iterator is BPlusTreeSeekableIterator<TKey, TValue> treeIterator)
-      return treeIterator.PeekBuffer(IsReverseIterator, out keys, out values, out index);
+    if (iterator is IBufferedSeekableIterator<TKey, TValue> bufferedIterator)
+      return bufferedIterator.PeekBuffer(IsReverseIterator, out keys, out values, out index);
     keys = null;
     values = null;
     index = 0;
@@ -531,18 +528,15 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
   void ReadLastOfRun(ISeekableIterator<TKey, TValue> iterator, int count, out TKey key, out TValue value)
   {
     var offset = IsReverseIterator ? 1 - count : count - 1;
+    if (offset != 0)
+      ((IBufferedSeekableIterator<TKey, TValue>)iterator).SkipInBuffer(offset);
     if (iterator is PrefetchingSeekableIterator<TKey, TValue> diskIterator)
     {
-      if (offset != 0)
-        diskIterator.Skip(offset);
       diskIterator.ReadCurrent(out key, out value);
       return;
     }
-    var treeIterator = (BPlusTreeSeekableIterator<TKey, TValue>)iterator;
-    if (offset != 0)
-      treeIterator.SkipInLeaf(offset);
-    key = treeIterator.CurrentKey;
-    value = treeIterator.CurrentValue;
+    key = iterator.CurrentKey;
+    value = iterator.CurrentValue;
   }
 
   void ReleaseResources()
@@ -551,7 +545,7 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
     Heap = null;
     SingleIterator = null;
     SingleDiskIterator = null;
-    SingleTreeIterator = null;
+    SingleBufferedIterator = null;
     SingleIteratorHasCurrent = false;
     DetachFromDiskSegments();
     SeekableIterators = null;

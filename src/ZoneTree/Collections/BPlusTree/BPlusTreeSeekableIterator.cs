@@ -1,7 +1,7 @@
 namespace ZoneTree.Collections;
 
 public sealed class BPlusTreeSeekableIterator<TKey, TValue>
-    : ISeekableIterator<TKey, TValue>
+    : ISeekableIterator<TKey, TValue>, IBufferedSeekableIterator<TKey, TValue>
 {
   public TKey CurrentKey =>
       HasCurrent ?
@@ -93,7 +93,7 @@ public sealed class BPlusTreeSeekableIterator<TKey, TValue>
   /// </summary>
   /// <remarks>
   /// The copy holds until the iterator moves to another leaf or seeks. A caller that
-  /// reads records from it moves past them with <see cref="SkipInLeaf(int)"/>.
+  /// reads records from it moves past them with <see cref="SkipInBuffer(int)"/>.
   /// </remarks>
   public int PeekBuffer(bool isReverse, out TKey[] keys, out TValue[] values, out int index)
   {
@@ -111,7 +111,7 @@ public sealed class BPlusTreeSeekableIterator<TKey, TValue>
   /// Moves by the offset within the copy of the current leaf, onto one
   /// of the records that <see cref="PeekBuffer"/> returned.
   /// </summary>
-  public void SkipInLeaf(int offset)
+  public void SkipInBuffer(int offset)
   {
     CurrentNode.Skip(offset);
   }
