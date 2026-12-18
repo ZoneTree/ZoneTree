@@ -892,4 +892,80 @@ public sealed class IteratorTests
     Assert.That(actual, Is.EqualTo(expected));
     Assert.That(readFromRuns, Is.EqualTo(expected.Count - 1));
   }
+
+  [Test]
+  public void ScansSpanningDiskAndMemoryReadRunsAcrossSegments([Values] bool reverse)
+  {
+    using var zoneTree = new ZoneTreeFactory<int, int>(new InMemoryFileStreamProvider())
+        .SetDataDirectory("disk-and-memory-runs")
+        .ConfigureWriteAheadLogOptions(options => options.Mode = WriteAheadLogMode.None)
+        .SetIsDeletedDelegate((in int key, in int value) => value == -1)
+        .SetMarkValueDeletedDelegate((ref int value) => value = -1)
+        .OpenOrCreate();
+    var expected = new SortedDictionary<int, int>();
+    for (var i = 0; i < 2000; ++i)
+    {
+      zoneTree.Upsert(i, i * 10);
+      expected[i] = i * 10;
+    }
+    zoneTree.Maintenance.MoveMutableSegmentForward();
+    zoneTree.Maintenance.StartMergeOperation()?.Join();
+    // The mutable segment holds keys above those of the disk segment, and newer records
+    // of some of its keys: updates, and deletes that hide the older records.
+    for (var i = 2000; i < 3000; ++i)
+    {
+      zoneTree.Upsert(i, i * 10);
+      expected[i] = i * 10;
+    }
+    for (var i = 0; i < 2000; i += 97)
+    {
+      zoneTree.Upsert(i, i * 10 + 1);
+      expected[i] = i * 10 + 1;
+    }
+    for (var i = 50; i < 2000; i += 151)
+    {
+      zoneTree.ForceDelete(i);
+      expected.Remove(i);
+    }
+    var expectedKeys = reverse ? expected.Keys.Reverse().ToList() : expected.Keys.ToList();
+
+    using var iterator = (ZoneTreeIterator<int, int>)(reverse
+        ? zoneTree.CreateReverseIterator()
+        : zoneTree.CreateIterator());
+    var step = reverse ? -1 : 1;
+    var random = new Random(5);
+    var actual = new List<int>();
+    var readFromRuns = 0;
+    while (true)
+    {
+      var length = iterator.PeekRun(out var keys, out var values, out var index);
+      if (length == 0)
+      {
+        if (!iterator.Next())
+          break;
+        Assert.That(iterator.CurrentValue, Is.EqualTo(expected[iterator.CurrentKey]));
+        actual.Add(iterator.CurrentKey);
+        continue;
+      }
+      var read = 1 + random.Next(length);
+      for (var i = 0; i < read; ++i)
+      {
+        var key = keys[index + i * step];
+        var value = values[index + i * step];
+        // The runs hold the deleted records, which the caller skips.
+        if (value == -1)
+          continue;
+        Assert.That(expected.TryGetValue(key, out var expectedValue) && expectedValue == value, Is.True,
+            $"the run read {key}: {value}, an older record or one of a deleted key");
+        actual.Add(key);
+        ++readFromRuns;
+      }
+      // Moving past the run can overwrite the buffer.
+      var lastKey = keys[index + (read - 1) * step];
+      iterator.SkipRun(read);
+      Assert.That(iterator.CurrentKey, Is.EqualTo(lastKey));
+    }
+    Assert.That(actual, Is.EqualTo(expectedKeys));
+    Assert.That(readFromRuns, Is.GreaterThan(expectedKeys.Count / 2), "the merge reads most records through runs");
+  }
 }

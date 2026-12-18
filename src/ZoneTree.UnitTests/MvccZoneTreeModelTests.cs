@@ -292,11 +292,16 @@ public sealed class MvccZoneTreeModelTests
       var reverse = random.Next(2) == 0;
       var hasSeek = random.Next(3) != 0;
       var seek = random.Next(KeyCount);
+      // A bounded scan ends at its bound, which is inclusive or not.
+      var hasBound = hasSeek && random.Next(2) == 0;
+      var bound = reverse ? seek - random.Next(KeyCount / 2) : seek + random.Next(KeyCount / 2);
+      var isBoundInclusive = random.Next(2) == 0;
       var limit = random.Next(3) == 0 ? int.MaxValue : 1 + random.Next(6);
       var expected = Enumerable.Range(0, KeyCount)
           .Select(key => (Key: key, Value: model.Expected(key)))
           .Where(x => x.Value.HasValue)
           .Where(x => !hasSeek || (reverse ? x.Key <= seek : x.Key >= seek))
+          .Where(x => !hasBound || (reverse ? x.Key > bound : x.Key < bound) || isBoundInclusive && x.Key == bound)
           .Select(x => KeyValuePair.Create(x.Key, x.Value.Value));
       if (reverse)
         expected = expected.Reverse();
@@ -305,7 +310,9 @@ public sealed class MvccZoneTreeModelTests
       using var iterator = reverse ?
           model.Transaction.CreateReverseIterator() :
           model.Transaction.CreateIterator();
-      if (hasSeek)
+      if (hasBound)
+        iterator.Seek(seek, bound, isBoundInclusive);
+      else if (hasSeek)
         iterator.Seek(seek);
       var actual = new List<KeyValuePair<int, int>>();
       // A batch read reads what a Next loop does, and joins the same range to the read set.
@@ -330,11 +337,14 @@ public sealed class MvccZoneTreeModelTests
           actual.Add(iterator.Current);
       }
       Assert.That(actual, Is.EqualTo(expectedList),
-          $"scan reverse={reverse} seek={(hasSeek ? seek : "first")} limit={limit} batched={batched}");
+          $"scan reverse={reverse} seek={(hasSeek ? seek : "first")} " +
+          $"bound={(hasBound ? $"{bound} inclusive={isBoundInclusive}" : "none")} limit={limit} batched={batched}");
 
-      // The scan observed every key between its start and its last key,
-      // or up to the end when it ran out of keys.
+      // The scan observed every key between its start and its last key, or up to
+      // its bound or the end when it ran out of keys. The keys are integers, so an
+      // exclusive bound ends the range at the key before it.
       var exhausted = actual.Count < limit;
+      var boundEnd = isBoundInclusive ? bound : reverse ? bound + 1 : bound - 1;
       var record = new ScanRecord
       {
         OwnKeysAtScan = new HashSet<int>(model.Writes.Keys),
@@ -344,15 +354,15 @@ public sealed class MvccZoneTreeModelTests
       {
         record.HasHigh = hasSeek;
         record.High = seek;
-        record.HasLow = !exhausted;
-        record.Low = exhausted ? 0 : actual[^1].Key;
+        record.HasLow = !exhausted || hasBound;
+        record.Low = !exhausted ? actual[^1].Key : hasBound ? boundEnd : 0;
       }
       else
       {
         record.HasLow = hasSeek;
         record.Low = seek;
-        record.HasHigh = !exhausted;
-        record.High = exhausted ? 0 : actual[^1].Key;
+        record.HasHigh = !exhausted || hasBound;
+        record.High = !exhausted ? actual[^1].Key : hasBound ? boundEnd : 0;
       }
       model.Scans.Add(record);
     }

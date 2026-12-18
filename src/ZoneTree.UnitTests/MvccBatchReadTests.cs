@@ -301,6 +301,73 @@ public sealed class MvccBatchReadTests
   }
 
   [Test]
+  public void BoundedScansOverDiskAndMemoryReadTheRange()
+  {
+    using var tree = CreateTree(DiskSegmentMode.SingleDiskSegment);
+    var state = new SortedDictionary<int, int>();
+    using (var tx = tree.BeginTransaction())
+    {
+      for (var i = 0; i < 1000; ++i)
+      {
+        tx.Upsert(i, i);
+        state[i] = i;
+      }
+      tx.Commit();
+    }
+    MergeAll(tree);
+    // The mutable segment holds the keys above those of the disk segment,
+    // new versions of the keys 100 to 149, and deletes of the keys 400 to 409.
+    using (var tx = tree.BeginTransaction())
+    {
+      for (var i = 1000; i < 2000; ++i)
+      {
+        tx.Upsert(i, i);
+        state[i] = i;
+      }
+      for (var i = 100; i < 150; ++i)
+      {
+        tx.Upsert(i, -i);
+        state[i] = -i;
+      }
+      for (var i = 400; i < 410; ++i)
+      {
+        tx.Delete(i);
+        state.Remove(i);
+      }
+      tx.Commit();
+    }
+
+    // Each range from the lower key to the higher one, which a reverse scan reads down:
+    // a segment past the range at the seek, a segment that leaves it during the scan,
+    // disjoint parts of both segments, memory alone, and both segments in the whole range.
+    var ranges = new (int Low, int High)[] { (300, 600), (120, 300), (900, 1100), (1500, 2500), (130, 405), (-5, 3) };
+    var random = new Random(11);
+    using var reader = tree.BeginReadOnlyTransaction();
+    foreach (var (low, high) in ranges)
+    {
+      foreach (var reverse in new[] { false, true })
+      {
+        foreach (var inclusive in new[] { false, true })
+        {
+          foreach (var mode in new[] { ReadMode.Next, ReadMode.Batch })
+          {
+            var expected = reverse
+                ? state.Reverse().Where(x => x.Key <= high && (x.Key > low || inclusive && x.Key == low)).ToList()
+                : state.Where(x => x.Key >= low && (x.Key < high || inclusive && x.Key == high)).ToList();
+            using var iterator = reverse ? reader.CreateReverseIterator() : reader.CreateIterator();
+            if (reverse)
+              iterator.Seek(high, low, inclusive);
+            else
+              iterator.Seek(low, high, inclusive);
+            Assert.That(ReadAll(iterator, mode, random), Is.EqualTo(expected),
+                $"[{low}, {high}] reverse={reverse} inclusive={inclusive} {mode}");
+          }
+        }
+      }
+    }
+  }
+
+  [Test]
   public void BatchReadsSkipTheDeletedVersionsOfADiskSegment([Values] bool batched)
   {
     // The first disk segment moves to the bottom, so the next merge keeps deleted records.

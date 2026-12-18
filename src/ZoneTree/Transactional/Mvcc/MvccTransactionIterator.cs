@@ -29,12 +29,16 @@ namespace ZoneTree.Transactional.Mvcc;
 /// <para>
 /// A bounded iterator ends before the first key past its bound: above it,
 /// or below it in reverse, and at the bound itself when the bound is exclusive.
+/// The storage iterator gets the bound, so the segments with no record within
+/// it leave its merge.
 /// </para>
 /// <para>
-/// When the storage iterator reads one disk segment or the mutable segment alone, the
-/// iterator reads the records of its buffer or of its copy of a leaf directly, as a run,
-/// instead of a call per record. The storage iterator moves past them when the run ends,
-/// before any other call of it.
+/// The iterator reads the records that the storage iterator returns next from one
+/// segment directly, as a run, instead of a call per record: from a disk segment's
+/// buffer or a copy of a leaf of the mutable segment, all of them when the storage
+/// iterator reads that segment alone, and those before the next records of the other
+/// segments when it merges several. The storage iterator moves past them when the run
+/// ends, before any other call of it.
 /// </para>
 /// </remarks>
 internal sealed class MvccTransactionIterator<TKey, TValue> : ITransactionIterator<TKey, TValue>
@@ -187,7 +191,20 @@ internal sealed class MvccTransactionIterator<TKey, TValue> : ITransactionIterat
     ResetPosition();
     // A forward seek skips transaction ids above every possibly visible version.
     // Reverse iteration starts at the oldest version of the key.
-    Inner.Seek(VersionedKey<TKey>.Data(in key, IsReverse ? long.MinValue : Math.Max(Transaction.TransactionId, Transaction.SnapshotTimestamp)));
+    var storageKey = VersionedKey<TKey>.Data(
+        in key, IsReverse ? long.MinValue : Math.Max(Transaction.TransactionId, Transaction.SnapshotTimestamp));
+    if (HasBound)
+    {
+      // In the direction of the iteration, the storage bound comes after every version of
+      // the bound key when the bound is inclusive, and before them when it is exclusive,
+      // so the storage records past it are those of the keys past the bound.
+      var boundVersion = IsReverse == IsBoundInclusive ? long.MaxValue : long.MinValue;
+      Inner.Seek(in storageKey, VersionedKey<TKey>.Data(in Bound, boundVersion), IsBoundInclusive);
+    }
+    else
+    {
+      Inner.Seek(in storageKey);
+    }
     if (IsReverse)
       StartRange(new KeyRange<TKey> { High = key, HasHigh = true, Low = key, HasLow = true });
     else

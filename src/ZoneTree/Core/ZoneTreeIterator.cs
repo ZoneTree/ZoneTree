@@ -78,6 +78,19 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
 
   TKey SeekKey;
 
+  /// <summary>
+  /// True when the caller reads no record past <see cref="Bound"/>.
+  /// </summary>
+  bool HasBound;
+
+  /// <summary>
+  /// The bound of the reads: the records after it, or before it in reverse, are past it,
+  /// and so is the bound itself unless <see cref="IsBoundInclusive"/>.
+  /// </summary>
+  TKey Bound;
+
+  bool IsBoundInclusive;
+
   volatile bool DoesRequireRefresh;
 
   public TKey CurrentKey
@@ -159,14 +172,32 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
       Refresh();
     if (!IsHeapFilled)
       SeekFirst();
-    var result = SingleIterator != null ?
-        NextSingleIterator() :
-        IsReverseIterator ? PrevInternal() : NextInternal();
+    var result = SingleIterator != null ? NextSingleIterator() : NextFromHeap();
     HasSeekKey = false;
     return result;
   }
 
   public void Seek(in TKey key)
+  {
+    HasBound = false;
+    SeekCore(in key);
+  }
+
+  /// <summary>
+  /// Seeks as <see cref="Seek(in TKey)"/> does, for a caller that reads no record past the
+  /// bound: after it, or before it in reverse, and the bound itself unless it is inclusive.
+  /// A segment whose next record is past the bound leaves the merge, at the seek or during
+  /// the reads, so the records of the last segment within it are read without the heap.
+  /// </summary>
+  internal void Seek(in TKey key, in TKey bound, bool isBoundInclusive)
+  {
+    HasBound = true;
+    Bound = bound;
+    IsBoundInclusive = isBoundInclusive;
+    SeekCore(in key);
+  }
+
+  void SeekCore(in TKey key)
   {
     HasSeekKey = false;
     if (DoesRequireRefresh || Heap == null)
@@ -182,6 +213,7 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
 
   public void SeekFirst()
   {
+    HasBound = false;
     HasSeekKey = false;
     ClearMarkers();
     if (Heap == null)
@@ -232,10 +264,8 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
       for (int i = 0; i < len; i++)
       {
         var s = SeekableIterators[i];
-        if (!s.SeekToLastSmallerOrEqualElement(in key))
-          continue;
-        var entry = new HeapEntry<TKey, TValue>(s.CurrentKey, s.CurrentValue, i);
-        Heap.Insert(entry);
+        if (s.SeekToLastSmallerOrEqualElement(in key))
+          InsertWithinBound(s, i);
       }
       SetHeapFilled();
       return;
@@ -243,24 +273,52 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
     for (int i = 0; i < len; i++)
     {
       var s = SeekableIterators[i];
-      if (!s.SeekToFirstGreaterOrEqualElement(in key))
-        continue;
-      var entry = new HeapEntry<TKey, TValue>(s.CurrentKey, s.CurrentValue, i);
-      Heap.Insert(entry);
+      if (s.SeekToFirstGreaterOrEqualElement(in key))
+        InsertWithinBound(s, i);
     }
     SetHeapFilled();
+  }
+
+  /// <summary>
+  /// Adds the current record of a sought segment to the heap, unless it is past the bound:
+  /// then so are the segment's later records, and the segment has nothing to read.
+  /// </summary>
+  void InsertWithinBound(ISeekableIterator<TKey, TValue> segment, int segmentIndex)
+  {
+    var key = segment.CurrentKey;
+    if (HasBound && IsPastBound(in key))
+      return;
+    Heap.Insert(new HeapEntry<TKey, TValue>(key, segment.CurrentValue, segmentIndex));
+  }
+
+  bool IsPastBound(in TKey key)
+  {
+    var result = Comparer.Compare(in key, in Bound);
+    if (IsReverseIterator)
+      result = -result;
+    return result > 0 || result == 0 && !IsBoundInclusive;
   }
 
   void SetHeapFilled()
   {
     IsHeapFilled = true;
+    SelectSingleIterator(true);
+  }
+
+  /// <summary>
+  /// Reads the segment of the heap alone, without heap updates, when it is the only one
+  /// left. Its next record is the heap's top. Only that record can repeat the previous key,
+  /// and <paramref name="checksPrev"/> tells whether it may.
+  /// </summary>
+  void SelectSingleIterator(bool checksPrev)
+  {
     SingleIterator = Heap.Count == 1
         ? SeekableIterators[Heap.Min.SegmentIndex]
         : null;
     SingleDiskIterator = SingleIterator as PrefetchingSeekableIterator<TKey, TValue>;
     SingleTreeIterator = SingleIterator as BPlusTreeSeekableIterator<TKey, TValue>;
     SingleIteratorHasCurrent = SingleIterator != null;
-    SingleIteratorChecksPrev = true;
+    SingleIteratorChecksPrev = checksPrev;
   }
 
   bool NextSingleIterator()
@@ -311,11 +369,14 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
   internal bool RequiresRefresh => DoesRequireRefresh;
 
   /// <summary>
-  /// Returns the run of records that <see cref="Next"/> reads next from a single segment,
-  /// so a caller reads them from the arrays without a call per record: the buffer of a disk
-  /// segment, or the copy of a leaf of the mutable segment. Forward, the records from
-  /// <paramref name="index"/> up; in reverse, from it down. Returns zero when the iterator
-  /// reads otherwise, or needs a refresh first.
+  /// Returns the run of records that <see cref="Next"/> reads next from the buffer of one
+  /// segment, so a caller reads them from the arrays without a call per record: a disk
+  /// segment's buffer, or the copy of a leaf of the mutable segment. When the iterator reads
+  /// a single segment, the run holds its buffered records; when it merges several, the
+  /// buffered records of the segment it reads next that come before the next records of the
+  /// others. Forward, the records from <paramref name="index"/> up; in reverse, from it down.
+  /// Returns zero when the next record has to go through <see cref="Next"/>, or the iterator
+  /// needs a refresh first.
   /// </summary>
   /// <remarks>
   /// The run holds the deleted records, which <see cref="Next"/> skips unless the iterator
@@ -326,23 +387,104 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
   [MethodImpl(MethodImplOptions.AggressiveInlining)]
   internal int PeekRun(out TKey[] keys, out TValue[] values, out int index)
   {
-    // The first record after a refresh can repeat the previous key, so Next reads it.
-    if (SingleIteratorHasCurrent &&
-        IsHeapFilled &&
-        !DoesRequireRefresh &&
-        !(SingleIteratorChecksPrev && HasPrev))
+    if (IsHeapFilled && !DoesRequireRefresh)
     {
-      var diskIterator = SingleDiskIterator;
-      if (diskIterator != null)
-        return diskIterator.PeekBuffer(IsReverseIterator, out keys, out values, out index);
-      var treeIterator = SingleTreeIterator;
-      if (treeIterator != null)
-        return treeIterator.PeekBuffer(IsReverseIterator, out keys, out values, out index);
+      if (SingleIterator == null)
+      {
+        if (Heap.Count > 1)
+          return PeekHeapRun(out keys, out values, out index);
+      }
+      // The first record after a refresh can repeat the previous key, so Next reads it.
+      else if (SingleIteratorHasCurrent && !(SingleIteratorChecksPrev && HasPrev))
+      {
+        var diskIterator = SingleDiskIterator;
+        if (diskIterator != null)
+          return diskIterator.PeekBuffer(IsReverseIterator, out keys, out values, out index);
+        var treeIterator = SingleTreeIterator;
+        if (treeIterator != null)
+          return treeIterator.PeekBuffer(IsReverseIterator, out keys, out values, out index);
+      }
     }
     keys = null;
     values = null;
     index = 0;
     return 0;
+  }
+
+  /// <summary>
+  /// Returns the run of the segment at the top of the heap: its buffered records before
+  /// the next record of the other segments. No other segment holds their keys, so they
+  /// need no merge. Its next record goes through <see cref="Next"/> instead when it
+  /// repeats the previous key, or has the key of another segment's next record.
+  /// </summary>
+  [MethodImpl(MethodImplOptions.NoInlining)]
+  int PeekHeapRun(out TKey[] keys, out TValue[] values, out int index)
+  {
+    var heap = Heap;
+    var top = heap.Min;
+    var length = PeekSegmentBuffer(SeekableIterators[top.SegmentIndex], out keys, out values, out index);
+    if (length == 0 || HasPrev && Comparer.Compare(in top.Key, in PrevKey) == 0)
+      return 0;
+    // The second record of the heap is a child of the top.
+    var items = heap.Items;
+    var next = items.Length == 2 || HeapEntryComparer.Compare(in items[1], in items[2]) < 0 ? 1 : 2;
+    return CountRecordsBefore(keys, index, length, in items[next].Key);
+  }
+
+  /// <summary>
+  /// Returns the buffer of a segment iterator that has one, as <see cref="PeekRun"/> does.
+  /// </summary>
+  int PeekSegmentBuffer(
+      ISeekableIterator<TKey, TValue> iterator, out TKey[] keys, out TValue[] values, out int index)
+  {
+    if (iterator is PrefetchingSeekableIterator<TKey, TValue> diskIterator)
+      return diskIterator.PeekBuffer(IsReverseIterator, out keys, out values, out index);
+    if (iterator is BPlusTreeSeekableIterator<TKey, TValue> treeIterator)
+      return treeIterator.PeekBuffer(IsReverseIterator, out keys, out values, out index);
+    keys = null;
+    values = null;
+    index = 0;
+    return 0;
+  }
+
+  /// <summary>
+  /// Counts the buffered records from the index on, in the direction of the iteration,
+  /// that come before the key. They form a prefix of the buffer. A gallop and a binary
+  /// search find its end with few comparisons, for a short prefix and a long one alike.
+  /// </summary>
+  int CountRecordsBefore(TKey[] keys, int index, int length, in TKey key)
+  {
+    var step = IsReverseIterator ? -1 : 1;
+    // The records before count come before the key, and those from end on do not.
+    var count = 0;
+    var end = length;
+    for (var probe = 0; probe < length; probe = probe * 2 + 1)
+    {
+      if (!IsBefore(in keys[index + probe * step], in key))
+      {
+        end = probe;
+        break;
+      }
+      count = probe + 1;
+    }
+    while (count < end)
+    {
+      var middle = count + (end - count) / 2;
+      if (IsBefore(in keys[index + middle * step], in key))
+        count = middle + 1;
+      else
+        end = middle;
+    }
+    return count;
+  }
+
+  /// <summary>
+  /// Tells whether the iteration reads the first key before the second one.
+  /// </summary>
+  bool IsBefore(in TKey x, in TKey y)
+  {
+    var result = Comparer.Compare(in x, in y);
+    return IsReverseIterator ? result > 0 : result < 0;
   }
 
   /// <summary>
@@ -352,36 +494,55 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
   /// </summary>
   internal void SkipRun(int count)
   {
-    var offset = IsReverseIterator ? 1 - count : count - 1;
+    var iterator = SingleIterator;
     TKey key;
     TValue value;
-    var diskIterator = SingleDiskIterator;
-    var treeIterator = SingleTreeIterator;
-    if (diskIterator != null)
+    if (iterator != null)
     {
-      if (offset != 0)
-        diskIterator.Skip(offset);
-      diskIterator.ReadCurrent(out key, out value);
-      SingleIteratorHasCurrent = IsReverseIterator ? diskIterator.Prev() : diskIterator.Next();
-    }
-    else if (treeIterator != null)
-    {
-      if (offset != 0)
-        treeIterator.SkipInLeaf(offset);
-      key = treeIterator.CurrentKey;
-      value = treeIterator.CurrentValue;
-      SingleIteratorHasCurrent = IsReverseIterator ? treeIterator.Prev() : treeIterator.Next();
+      ReadLastOfRun(iterator, count, out key, out value);
+      SingleIteratorHasCurrent = IsReverseIterator ? iterator.Prev() : iterator.Next();
+      SingleIteratorChecksPrev = false;
     }
     else
     {
+      var heap = Heap;
       // The tree's disposal released the segments.
-      return;
+      if (heap == null || heap.Count == 0)
+        return;
+      var segmentIndex = heap.Min.SegmentIndex;
+      ReadLastOfRun(SeekableIterators[segmentIndex], count, out key, out value);
+      AdvanceTopSegment(segmentIndex);
+      PrevKey = key;
+      HasPrev = true;
+      // The run ended before the next records of the other segments.
+      if (heap.Count == 1)
+        SelectSingleIterator(false);
     }
-    SingleIteratorChecksPrev = false;
     CurrentKey = key;
     CurrentValue = value;
     HasCurrent = true;
     HasSeekKey = false;
+  }
+
+  /// <summary>
+  /// Moves a segment iterator onto the last record of a run that the caller
+  /// read from its buffer, and reads it.
+  /// </summary>
+  void ReadLastOfRun(ISeekableIterator<TKey, TValue> iterator, int count, out TKey key, out TValue value)
+  {
+    var offset = IsReverseIterator ? 1 - count : count - 1;
+    if (iterator is PrefetchingSeekableIterator<TKey, TValue> diskIterator)
+    {
+      if (offset != 0)
+        diskIterator.Skip(offset);
+      diskIterator.ReadCurrent(out key, out value);
+      return;
+    }
+    var treeIterator = (BPlusTreeSeekableIterator<TKey, TValue>)iterator;
+    if (offset != 0)
+      treeIterator.SkipInLeaf(offset);
+    key = treeIterator.CurrentKey;
+    value = treeIterator.CurrentValue;
   }
 
   void ReleaseResources()
@@ -454,105 +615,69 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
     }
   }
 
-  bool PrevInternal()
+  /// <summary>
+  /// Reads the next record of the merge: the top of the heap, which holds the next record
+  /// of each segment, and of the newest segment among records with the same key. The older
+  /// records of a key, and those of a deleted key, are skipped. When one segment is left,
+  /// the reads continue from it alone.
+  /// </summary>
+  bool NextFromHeap()
   {
-    int minSegmentIndex;
-    void skipElement()
+    var heap = Heap;
+    while (heap.Count > 0)
     {
-      var minSegment = SeekableIterators[minSegmentIndex];
-      if (minSegment.Prev())
+      var top = heap.Min;
+      var segmentIndex = top.SegmentIndex;
+      if (!IncludeDeletedRecords && IsDeleted(top.Key, top.Value))
       {
-        var key = minSegment.CurrentKey;
-        var value = minSegment.CurrentValue;
-        Heap.ReplaceMin(new HeapEntry<TKey, TValue>(key, value, minSegmentIndex));
+        AdvanceTopSegment(segmentIndex);
+        PrevKey = top.Key;
+        HasPrev = true;
+      }
+      else if (HasPrev && Comparer.Compare(in top.Key, in PrevKey) == 0)
+      {
+        AdvanceTopSegment(segmentIndex);
       }
       else
       {
-        Heap.RemoveMin();
-      }
-    }
-
-    while (Heap.Count > 0)
-    {
-      var minEntry = Heap.Min;
-      minSegmentIndex = minEntry.SegmentIndex;
-
-      // ignore deleted entries.
-      if (!IncludeDeletedRecords && IsDeleted(minEntry.Key, minEntry.Value))
-      {
-        skipElement();
-        PrevKey = minEntry.Key;
+        PrevKey = top.Key;
         HasPrev = true;
-        continue;
+        CurrentKey = top.Key;
+        CurrentValue = top.Value;
+        HasCurrent = true;
+        AdvanceTopSegment(segmentIndex);
+        if (heap.Count == 1)
+          SelectSingleIterator(true);
+        return true;
       }
-
-      if (HasPrev && Comparer.Compare(minEntry.Key, PrevKey) == 0)
+      if (heap.Count == 1)
       {
-        skipElement();
-        continue;
+        SelectSingleIterator(true);
+        return NextSingleIterator();
       }
-      PrevKey = minEntry.Key;
-      HasPrev = true;
-
-      CurrentKey = minEntry.Key;
-      CurrentValue = minEntry.Value;
-      HasCurrent = true;
-      skipElement();
-      return true;
     }
     HasCurrent = false;
     return false;
   }
 
-  bool NextInternal()
+  /// <summary>
+  /// Moves the segment of the heap's top record to its next record, which replaces the top.
+  /// A segment leaves the heap at its end, or at a record past the bound, as the caller
+  /// reads no record past it.
+  /// </summary>
+  void AdvanceTopSegment(int segmentIndex)
   {
-    int minSegmentIndex;
-    void skipElement()
+    var segment = SeekableIterators[segmentIndex];
+    if (IsReverseIterator ? segment.Prev() : segment.Next())
     {
-      var minSegment = SeekableIterators[minSegmentIndex];
-      if (minSegment.Next())
+      var key = segment.CurrentKey;
+      if (!HasBound || !IsPastBound(in key))
       {
-        var key = minSegment.CurrentKey;
-        var value = minSegment.CurrentValue;
-        Heap.ReplaceMin(new HeapEntry<TKey, TValue>(key, value, minSegmentIndex));
-      }
-      else
-      {
-        Heap.RemoveMin();
+        Heap.ReplaceMin(new HeapEntry<TKey, TValue>(key, segment.CurrentValue, segmentIndex));
+        return;
       }
     }
-    ;
-
-    while (Heap.Count > 0)
-    {
-      var minEntry = Heap.Min;
-      minSegmentIndex = minEntry.SegmentIndex;
-
-      // ignore deleted entries.
-      if (!IncludeDeletedRecords && IsDeleted(minEntry.Key, minEntry.Value))
-      {
-        skipElement();
-        PrevKey = minEntry.Key;
-        HasPrev = true;
-        continue;
-      }
-
-      if (HasPrev && Comparer.Compare(minEntry.Key, PrevKey) == 0)
-      {
-        skipElement();
-        continue;
-      }
-      PrevKey = minEntry.Key;
-      HasPrev = true;
-
-      CurrentKey = minEntry.Key;
-      CurrentValue = minEntry.Value;
-      HasCurrent = true;
-      skipElement();
-      return true;
-    }
-    HasCurrent = false;
-    return false;
+    Heap.RemoveMin();
   }
 
   public void Dispose()
