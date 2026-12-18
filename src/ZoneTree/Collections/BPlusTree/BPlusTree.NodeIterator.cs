@@ -33,6 +33,11 @@ public sealed partial class BPlusTree<TKey, TValue>
 
     public bool HasCurrent => CurrentIndex >= 0 && CurrentIndex < Length;
 
+    /// <summary>
+    /// The index of the current record in <see cref="Keys"/> and <see cref="Values"/>.
+    /// </summary>
+    public int Position => CurrentIndex;
+
     int CurrentIndex = -1;
 
     TKey[] keys = Array.Empty<TKey>();
@@ -125,6 +130,15 @@ public sealed partial class BPlusTree<TKey, TValue>
         return false;
       --CurrentIndex;
       return CurrentIndex >= 0;
+    }
+
+    /// <summary>
+    /// Moves by the offset within the copy of the leaf.
+    /// The caller keeps the position on a record of the leaf.
+    /// </summary>
+    public void Skip(int offset)
+    {
+      CurrentIndex += offset;
     }
 
     public void SeekBegin()

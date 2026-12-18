@@ -31,9 +31,10 @@ namespace ZoneTree.Transactional.Mvcc;
 /// or below it in reverse, and at the bound itself when the bound is exclusive.
 /// </para>
 /// <para>
-/// When the storage iterator reads one disk segment, the iterator reads the records of
-/// its buffer directly, as a run, instead of a call per record. The storage iterator
-/// moves past them when the run ends, before any other call of it.
+/// When the storage iterator reads one disk segment or the mutable segment alone, the
+/// iterator reads the records of its buffer or of its copy of a leaf directly, as a run,
+/// instead of a call per record. The storage iterator moves past them when the run ends,
+/// before any other call of it.
 /// </para>
 /// </remarks>
 internal sealed class MvccTransactionIterator<TKey, TValue> : ITransactionIterator<TKey, TValue>

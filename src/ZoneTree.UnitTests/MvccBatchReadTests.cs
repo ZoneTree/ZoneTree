@@ -256,7 +256,7 @@ public sealed class MvccBatchReadTests
   }
 
   [Test]
-  public void BatchReadsOfOneScanMatchItsNextCalls([Values] bool reverse)
+  public void BatchReadsOfOneScanMatchItsNextCalls([Values] bool reverse, [Values] bool merged)
   {
     using var tree = CreateTree(DiskSegmentMode.SingleDiskSegment);
     using (var tx = tree.BeginTransaction())
@@ -265,14 +265,16 @@ public sealed class MvccBatchReadTests
         tx.Upsert(i, i * 10);
       tx.Commit();
     }
-    MergeAll(tree);
+    // Merged, the records sit in the disk segment; otherwise in the leaves of the mutable segment.
+    if (merged)
+      MergeAll(tree);
     using var reader = tree.BeginReadOnlyTransaction();
     using var iterator = reverse ? reader.CreateReverseIterator() : reader.CreateIterator();
     var keys = new int[100];
     var values = new int[100];
     var expected = reverse ? 999 : 0;
     var step = reverse ? -1 : 1;
-    // Batches and single records take turns over the run of the disk segment's buffer.
+    // Batches and single records take turns over the runs of the segment.
     for (var round = 0; ; ++round)
     {
       if (round % 3 == 2)

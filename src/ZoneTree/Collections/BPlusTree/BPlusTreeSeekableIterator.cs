@@ -85,6 +85,37 @@ public sealed class BPlusTreeSeekableIterator<TKey, TValue>
     return CurrentNode.HasCurrent;
   }
 
+  /// <summary>
+  /// Returns the copy of the current leaf: the index of the current record in it, and the
+  /// number of records from the current one on in the direction of the iteration. Forward,
+  /// they are the records at the index and after it; in reverse, the records at the index
+  /// and before it.
+  /// </summary>
+  /// <remarks>
+  /// The copy holds until the iterator moves to another leaf or seeks. A caller that
+  /// reads records from it moves past them with <see cref="SkipInLeaf(int)"/>.
+  /// </remarks>
+  public int PeekBuffer(bool isReverse, out TKey[] keys, out TValue[] values, out int index)
+  {
+    if (!HasCurrent)
+      throw new IndexOutOfRangeException(
+          "Iterator is not in a valid position. Have you forgotten to call Next() or Prev()?");
+    var node = CurrentNode;
+    keys = node.Keys;
+    values = node.Values;
+    index = node.Position;
+    return isReverse ? index + 1 : node.Length - index;
+  }
+
+  /// <summary>
+  /// Moves by the offset within the copy of the current leaf, onto one
+  /// of the records that <see cref="PeekBuffer"/> returned.
+  /// </summary>
+  public void SkipInLeaf(int offset)
+  {
+    CurrentNode.Skip(offset);
+  }
+
   public bool SeekBegin()
   {
     if (PositionOnEmptyTree())

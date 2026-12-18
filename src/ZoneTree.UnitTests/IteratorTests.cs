@@ -1,6 +1,8 @@
 using System;
+using ZoneTree.AbstractFileStream;
 using ZoneTree.Collections;
 using ZoneTree.Comparers;
+using ZoneTree.Core;
 using ZoneTree.Options;
 using ZoneTree.Serializers;
 
@@ -826,5 +828,68 @@ public sealed class IteratorTests
       Assert.That(value, Is.EqualTo(expectedValue));
     }
     Assert.That(listIndex, Is.EqualTo(list.Count));
+  }
+
+  [Test]
+  public void ScansOfTheMutableSegmentAloneReadRuns([Values] bool reverse)
+  {
+    using var zoneTree = new ZoneTreeFactory<int, int>(new InMemoryFileStreamProvider())
+        .SetDataDirectory("mutable-segment-runs")
+        .ConfigureWriteAheadLogOptions(options => options.Mode = WriteAheadLogMode.None)
+        .SetIsDeletedDelegate((in int key, in int value) => value == -1)
+        .SetMarkValueDeletedDelegate((ref int value) => value = -1)
+        .OpenOrCreate();
+    const int count = 1000;
+    for (var i = 0; i < count; ++i)
+      zoneTree.Upsert(i, i * 10);
+    for (var i = 0; i < count; i += 7)
+      zoneTree.ForceDelete(i);
+    var expected = Enumerable.Range(0, count).Where(x => x % 7 != 0).ToList();
+    if (reverse)
+      expected.Reverse();
+
+    using var iterator = (ZoneTreeIterator<int, int>)(reverse
+        ? zoneTree.CreateReverseIterator()
+        : zoneTree.CreateIterator());
+    var step = reverse ? -1 : 1;
+    var random = new Random(3);
+    var actual = new List<int>();
+    // The first read fills the heap, and the records after it come through runs
+    // over the copies of the leaves, which span several leaves in each direction.
+    Assert.That(iterator.Next(), Is.True);
+    actual.Add(iterator.CurrentKey);
+    var readFromRuns = 0;
+    while (true)
+    {
+      var length = iterator.PeekRun(out var keys, out var values, out var index);
+      if (length == 0)
+      {
+        if (!iterator.Next())
+          break;
+        actual.Add(iterator.CurrentKey);
+        continue;
+      }
+      var read = 1 + random.Next(length);
+      for (var i = 0; i < read; ++i)
+      {
+        var key = keys[index + i * step];
+        var value = values[index + i * step];
+        // The runs hold the deleted records, which the caller skips.
+        if (value == -1)
+        {
+          Assert.That(key % 7, Is.Zero);
+          continue;
+        }
+        Assert.That(value, Is.EqualTo(key * 10));
+        actual.Add(key);
+        ++readFromRuns;
+      }
+      // Moving past the run can copy the next leaf into the same arrays.
+      var lastKey = keys[index + (read - 1) * step];
+      iterator.SkipRun(read);
+      Assert.That(iterator.CurrentKey, Is.EqualTo(lastKey));
+    }
+    Assert.That(actual, Is.EqualTo(expected));
+    Assert.That(readFromRuns, Is.EqualTo(expected.Count - 1));
   }
 }
