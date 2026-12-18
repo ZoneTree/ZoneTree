@@ -987,6 +987,15 @@ public sealed class IteratorTests
     using (var zoneTree = CreateFactory(provider, "reloaded-read-only-runs").OpenOrCreate())
     {
       Assert.That(zoneTree.Maintenance.ReadOnlySegments.Single(), Is.InstanceOf<ReadOnlySegment<int, int>>());
+      // Point reads search the segment's arrays, including keys before and after its keys.
+      for (var key = -1; key <= 1000; ++key)
+      {
+        var isExpected = expected.TryGetValue(key, out var expectedValue);
+        Assert.That(zoneTree.TryGet(key, out var value), Is.EqualTo(isExpected), $"key {key}");
+        if (isExpected)
+          Assert.That(value, Is.EqualTo(expectedValue));
+        Assert.That(zoneTree.ContainsKey(key), Is.EqualTo(isExpected), $"key {key}");
+      }
       var expectedKeys = reverse ? expected.Keys.Reverse().ToList() : expected.Keys.ToList();
       using var iterator = (ZoneTreeIterator<int, int>)(reverse
           ? zoneTree.CreateReverseIterator()

@@ -76,34 +76,14 @@ public sealed class ArraySeekableIterator<TKey, TValue>
 
   public bool SeekToFirstGreaterOrEqualElement(in TKey key)
   {
-    position = FindPosition(in key, false);
+    position = BinarySearchAlgorithms.FirstGreaterOrEqualPosition(Keys, 0, Keys.Length - 1, Comparer, in key);
     return HasCurrent;
   }
 
   public bool SeekToLastSmallerOrEqualElement(in TKey key)
   {
-    position = FindPosition(in key, true) - 1;
+    position = BinarySearchAlgorithms.LastSmallerOrEqualPosition(Keys, 0, Keys.Length - 1, Comparer, in key);
     return HasCurrent;
-  }
-
-  /// <summary>
-  /// Returns the position of the first key at or after the key,
-  /// or after it when <paramref name="isAfterKey"/> is true.
-  /// </summary>
-  int FindPosition(in TKey key, bool isAfterKey)
-  {
-    var left = 0;
-    var right = Keys.Length;
-    while (left < right)
-    {
-      var middle = left + (right - left) / 2;
-      var result = Comparer.Compare(in Keys[middle], in key);
-      if (result < 0 || result == 0 && isAfterKey)
-        left = middle + 1;
-      else
-        right = middle;
-    }
-    return left;
   }
 
   public void Skip(long offset)
