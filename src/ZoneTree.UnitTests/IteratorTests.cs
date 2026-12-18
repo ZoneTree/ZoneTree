@@ -1,7 +1,10 @@
 using System;
+using ZoneTree.AbstractFileStream;
 using ZoneTree.Collections;
 using ZoneTree.Comparers;
+using ZoneTree.Core;
 using ZoneTree.Options;
+using ZoneTree.Segments.InMemory;
 using ZoneTree.Serializers;
 
 namespace ZoneTree.UnitTests;
@@ -826,5 +829,233 @@ public sealed class IteratorTests
       Assert.That(value, Is.EqualTo(expectedValue));
     }
     Assert.That(listIndex, Is.EqualTo(list.Count));
+  }
+
+  /// <summary>
+  /// Reads the iterator through its runs, a random part of each, and through Next when it
+  /// has none, or at random when <paramref name="mixesNext"/> is true. Checks each record
+  /// against the expected records, and returns the keys read.
+  /// </summary>
+  static List<int> ReadThroughRuns(
+      ZoneTreeIterator<int, int> iterator,
+      bool reverse,
+      IDictionary<int, int> expected,
+      Random random,
+      out int readFromRuns,
+      bool mixesNext = false)
+  {
+    var step = reverse ? -1 : 1;
+    var actual = new List<int>();
+    readFromRuns = 0;
+    while (true)
+    {
+      int[] keys = null;
+      int[] values = null;
+      var index = 0;
+      var length = mixesNext && random.Next(3) == 0
+          ? 0
+          : iterator.PeekRun(out keys, out values, out index);
+      if (length == 0)
+      {
+        if (!iterator.Next())
+          return actual;
+        Assert.That(iterator.CurrentValue, Is.EqualTo(expected[iterator.CurrentKey]));
+        actual.Add(iterator.CurrentKey);
+        continue;
+      }
+      var read = 1 + random.Next(length);
+      for (var i = 0; i < read; ++i)
+      {
+        var key = keys[index + i * step];
+        var value = values[index + i * step];
+        // The runs hold the deleted records, which the caller skips.
+        if (value == -1)
+          continue;
+        Assert.That(expected.TryGetValue(key, out var expectedValue) && expectedValue == value, Is.True,
+            $"the run read {key}: {value}, an older record or one of a deleted key");
+        actual.Add(key);
+        ++readFromRuns;
+      }
+      // Moving past the run can overwrite the buffer.
+      var lastKey = keys[index + (read - 1) * step];
+      iterator.SkipRun(read);
+      Assert.That(iterator.CurrentKey, Is.EqualTo(lastKey));
+    }
+  }
+
+  static ZoneTreeFactory<int, int> CreateFactory(InMemoryFileStreamProvider provider, string dataPath)
+  {
+    return new ZoneTreeFactory<int, int>(provider)
+        .SetDataDirectory(dataPath)
+        .SetIsDeletedDelegate((in int key, in int value) => value == -1)
+        .SetMarkValueDeletedDelegate((ref int value) => value = -1);
+  }
+
+  [Test]
+  public void ScansOfOneMemorySegmentAloneReadRuns(
+      [Values] bool reverse, [Values] bool isFrozen, [Values] bool mixesNext)
+  {
+    using var zoneTree = CreateFactory(new InMemoryFileStreamProvider(), "memory-segment-runs")
+        .ConfigureWriteAheadLogOptions(options => options.Mode = WriteAheadLogMode.None)
+        .OpenOrCreate();
+    const int count = 1000;
+    var expected = new SortedDictionary<int, int>();
+    for (var i = 0; i < count; ++i)
+    {
+      zoneTree.Upsert(i, i * 10);
+      expected[i] = i * 10;
+    }
+    for (var i = 0; i < count; i += 7)
+    {
+      zoneTree.ForceDelete(i);
+      expected.Remove(i);
+    }
+    // A frozen segment waits in the read-only segments for its merge, and its runs are its leaves.
+    if (isFrozen)
+      zoneTree.Maintenance.MoveMutableSegmentForward();
+    var expectedKeys = reverse ? expected.Keys.Reverse().ToList() : expected.Keys.ToList();
+
+    using var iterator = (ZoneTreeIterator<int, int>)(reverse
+        ? zoneTree.CreateReverseIterator()
+        : zoneTree.CreateIterator());
+    var actual = ReadThroughRuns(iterator, reverse, expected, new Random(3), out var readFromRuns, mixesNext);
+    Assert.That(actual, Is.EqualTo(expectedKeys));
+    // The first read fills the heap, and the records after it come through runs,
+    // which span several leaves in each direction. Next reads from the same runs.
+    if (!mixesNext)
+      Assert.That(readFromRuns, Is.EqualTo(expectedKeys.Count - 1));
+  }
+
+  [Test]
+  public void ScansSpanningDiskAndMemoryReadRunsAcrossSegments(
+      [Values] bool reverse, [Values] bool hasReadOnlySegment, [Values] bool mixesNext)
+  {
+    using var zoneTree = CreateFactory(new InMemoryFileStreamProvider(), "disk-and-memory-runs")
+        .ConfigureWriteAheadLogOptions(options => options.Mode = WriteAheadLogMode.None)
+        .OpenOrCreate();
+    var expected = new SortedDictionary<int, int>();
+    for (var i = 0; i < 2000; ++i)
+    {
+      zoneTree.Upsert(i, i * 10);
+      expected[i] = i * 10;
+    }
+    zoneTree.Maintenance.MoveMutableSegmentForward();
+    zoneTree.Maintenance.StartMergeOperation()?.Join();
+    // The memory holds keys above those of the disk segment, and newer records of some
+    // of its keys: updates, and deletes that hide the older records. With a read-only
+    // segment, the updates and the lower half of the new keys wait for their merge in it.
+    for (var i = 0; i < 2000; i += 97)
+    {
+      zoneTree.Upsert(i, i * 10 + 1);
+      expected[i] = i * 10 + 1;
+    }
+    for (var i = 2000; i < 3000; ++i)
+    {
+      if (hasReadOnlySegment && i == 2500)
+        zoneTree.Maintenance.MoveMutableSegmentForward();
+      zoneTree.Upsert(i, i * 10);
+      expected[i] = i * 10;
+    }
+    for (var i = 50; i < 2000; i += 151)
+    {
+      zoneTree.ForceDelete(i);
+      expected.Remove(i);
+    }
+    Assert.That(zoneTree.Maintenance.ReadOnlySegmentsCount, Is.EqualTo(hasReadOnlySegment ? 1 : 0));
+    var expectedKeys = reverse ? expected.Keys.Reverse().ToList() : expected.Keys.ToList();
+
+    using var iterator = (ZoneTreeIterator<int, int>)(reverse
+        ? zoneTree.CreateReverseIterator()
+        : zoneTree.CreateIterator());
+    var actual = ReadThroughRuns(iterator, reverse, expected, new Random(5), out var readFromRuns, mixesNext);
+    Assert.That(actual, Is.EqualTo(expectedKeys));
+    if (!mixesNext)
+      Assert.That(readFromRuns, Is.GreaterThan(expectedKeys.Count / 2), "the merge reads most records through runs");
+  }
+
+  [Test]
+  public void ScansOfAReloadedReadOnlySegmentReadRuns([Values] bool reverse)
+  {
+    var provider = new InMemoryFileStreamProvider();
+    var expected = new SortedDictionary<int, int>();
+    using (var zoneTree = CreateFactory(provider, "reloaded-read-only-runs").OpenOrCreate())
+    {
+      for (var i = 0; i < 1000; ++i)
+      {
+        zoneTree.Upsert(i, i * 10);
+        expected[i] = i * 10;
+      }
+      for (var i = 0; i < 1000; i += 7)
+      {
+        zoneTree.ForceDelete(i);
+        expected.Remove(i);
+      }
+      // A reload builds the read-only segment from its WAL, into sorted arrays.
+      zoneTree.Maintenance.MoveMutableSegmentForward();
+    }
+
+    using (var zoneTree = CreateFactory(provider, "reloaded-read-only-runs").OpenOrCreate())
+    {
+      Assert.That(zoneTree.Maintenance.ReadOnlySegments.Single(), Is.InstanceOf<ReadOnlySegment<int, int>>());
+      // Point reads search the segment's arrays, including keys before and after its keys.
+      for (var key = -1; key <= 1000; ++key)
+      {
+        var isExpected = expected.TryGetValue(key, out var expectedValue);
+        Assert.That(zoneTree.TryGet(key, out var value), Is.EqualTo(isExpected), $"key {key}");
+        if (isExpected)
+          Assert.That(value, Is.EqualTo(expectedValue));
+        Assert.That(zoneTree.ContainsKey(key), Is.EqualTo(isExpected), $"key {key}");
+      }
+      var expectedKeys = reverse ? expected.Keys.Reverse().ToList() : expected.Keys.ToList();
+      using var iterator = (ZoneTreeIterator<int, int>)(reverse
+          ? zoneTree.CreateReverseIterator()
+          : zoneTree.CreateIterator());
+      var actual = ReadThroughRuns(iterator, reverse, expected, new Random(13), out var readFromRuns);
+      Assert.That(actual, Is.EqualTo(expectedKeys));
+      Assert.That(readFromRuns, Is.EqualTo(expectedKeys.Count - 1));
+    }
+  }
+
+  [Test]
+  public void ArraySeekableIteratorSeeksAndMovesAsTheSortedArrays()
+  {
+    var keys = Enumerable.Range(0, 100).Select(x => x * 2).ToArray();
+    var values = keys.Select(x => x + 1).ToArray();
+    var iterator = new ArraySeekableIterator<int, int>(keys, values, new Int32ComparerAscending());
+    var random = new Random(17);
+    for (var round = 0; round < 200; ++round)
+    {
+      // The sought key can be before the first key or after the last one.
+      var reverse = random.Next(2) == 0;
+      var target = random.Next(-5, 205);
+      var position = Array.BinarySearch(keys, target);
+      if (position < 0)
+        position = reverse ? ~position - 1 : ~position;
+      var found = reverse
+          ? iterator.SeekToLastSmallerOrEqualElement(target)
+          : iterator.SeekToFirstGreaterOrEqualElement(target);
+      Assert.That(found, Is.EqualTo(position >= 0 && position < keys.Length), $"seek {target}");
+      for (var step = 0; step < 20; ++step)
+      {
+        if (position >= 0 && position < keys.Length)
+        {
+          Assert.That(iterator.CurrentKey, Is.EqualTo(keys[position]));
+          Assert.That(iterator.CurrentValue, Is.EqualTo(keys[position] + 1));
+          var count = iterator.PeekBuffer(reverse, out var bufferKeys, out _, out var index);
+          Assert.That(bufferKeys[index], Is.EqualTo(keys[position]));
+          Assert.That(count, Is.EqualTo(reverse ? position + 1 : keys.Length - position));
+        }
+        else
+        {
+          Assert.That(iterator.HasCurrent, Is.False);
+        }
+        // At an end, the iterator keeps its position.
+        var forward = random.Next(2) == 0;
+        var moved = forward ? iterator.Next() : iterator.Prev();
+        Assert.That(moved, Is.EqualTo(forward ? position < keys.Length - 1 : position >= 1));
+        if (moved)
+          position += forward ? 1 : -1;
+      }
+    }
   }
 }

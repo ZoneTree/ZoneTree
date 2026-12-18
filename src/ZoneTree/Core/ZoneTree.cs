@@ -242,7 +242,13 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
     OnCannotDropDiskSegment?.Invoke(ds, e);
   }
 
-  public void SaveMetadata()
+  public void SaveMetadata() => SaveMetadata(false);
+
+  /// <summary>
+  /// Saves the metadata from the live state. <paramref name="isClosing"/> tells that the tree
+  /// closes, so no move of the mutable segment follows the save.
+  /// </summary>
+  void SaveMetadata(bool isClosing)
   {
     lock (ShortMergerLock)
       lock (SegmentLock)
@@ -252,12 +258,14 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
         // the new metadata keeps that, or the move that publishes it would be unrecorded. An
         // empty mutable segment stays mutable instead, and the next segment goes: the next move
         // records one itself. A write that lands meanwhile is in the mutable segment's WAL.
+        // On close, no move publishes the next segment, so it goes too, and the mutable
+        // segment reloads as mutable instead of as a read-only segment that waits for a merge.
         // The next segment is forgotten before the save: a failed save may still leave the
         // new metadata, which does not record it, so no move may publish it afterward. Its
         // WAL goes only after the save; until then the previous metadata may still use it.
         var next = NextMutableSegment;
         IMutableSegment<TKey, TValue> discarded = null;
-        if (next != null && MutableSegment.Length == 0)
+        if (next != null && (MutableSegment.Length == 0 || isClosing))
         {
           discarded = next;
           next = null;
@@ -394,7 +402,9 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
 
   /// <summary>
   /// Saves the metadata when it lacks the last op index or the records of the meta WAL, so
-  /// that the next load finds nothing to save. An unchanged tree writes nothing.
+  /// that the next load finds nothing to save, or when a next mutable segment is recorded:
+  /// the save discards it, so the mutable segment reloads as mutable. An unchanged tree
+  /// writes nothing.
   /// </summary>
   /// <remarks>
   /// Without it, every load after writes saves the metadata to persist the last op index
@@ -408,14 +418,21 @@ public sealed partial class ZoneTree<TKey, TValue> : IZoneTree<TKey, TValue>, IZ
     if (MetaWal.IsDisposed)
       return;
     // No next mutable segment is recorded after the save.
+    bool hasNextMutableSegment;
     lock (SegmentLock)
+    {
       IsNextMutableSegmentStopped = true;
-    if (MetaWal.IsMetadataComplete &&
+      hasNextMutableSegment = NextMutableSegment != null;
+    }
+    // A recorded next mutable segment leaves the mutable segment read-only in the
+    // metadata, so the save that discards it runs even when the metadata is complete.
+    if (!hasNextMutableSegment &&
+        MetaWal.IsMetadataComplete &&
         MutableSegment.OpIndexProvider.LastId <= ZoneTreeMeta.MaximumOpIndex)
       return;
     try
     {
-      SaveMetadata();
+      SaveMetadata(true);
     }
     catch (Exception e)
     {

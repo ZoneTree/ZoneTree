@@ -336,12 +336,14 @@ public sealed class BPlusTreeBuildTests
     tree.BuildFromSorted(keys, values, keys.Length);
     // Three quarters of a leaf: each built leaf takes a quarter more before it splits.
     var leafCount = 0;
-    for (var iterator = tree.GetFirstIterator(); iterator != null; iterator = iterator.GetNextNodeIterator())
+    var iterator = tree.GetFirstIterator();
+    do
     {
-      Assert.That(iterator.Keys, Has.Length.EqualTo(96));
+      Assert.That(iterator.Length, Is.EqualTo(96));
       Assert.That(iterator.Node.Keys, Has.Length.EqualTo(size));
       ++leafCount;
     }
+    while (iterator.MoveToNextNode());
     Assert.That(leafCount, Is.EqualTo(100));
   }
 

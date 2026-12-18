@@ -130,6 +130,64 @@ public sealed class MutableSegmentRotationTests
     Assert.That(files.ReadAllBytes(metaWalPath), Is.Empty);
   }
 
+  /// <summary>
+  /// Fills a segment so that a write moves it forward, writes a tail of records to the next
+  /// mutable segment, and waits until the segment after that is recorded, which records the
+  /// mutable segment as read-only.
+  /// </summary>
+  static IZoneTree<int, int> WriteATailAfterAMove(ZoneTreeFactory<int, int> factory, int segmentSize, int tail)
+  {
+    var tree = factory.Create();
+    for (var key = 0; key < segmentSize + tail; ++key)
+      tree.Upsert(key, key + 1);
+    Engine(tree).WaitForNextMutableSegment();
+    Assert.That(tree.Maintenance.ReadOnlySegments, Has.Count.EqualTo(1));
+    Assert.That(tree.Maintenance.MutableSegment.Length, Is.EqualTo(tail));
+    return tree;
+  }
+
+  [TestCase(WriteAheadLogMode.Private)]
+  [TestCase(WriteAheadLogMode.Shared)]
+  public void ACleanCloseReloadsTheMutableSegmentAsMutable(WriteAheadLogMode mode)
+  {
+    const int segmentSize = 10;
+    const int tail = 5;
+    var files = new InMemoryFileStreamProvider();
+    ZoneTreeFactory<int, int> Factory() => MutableSegmentRotationTests.Factory(files, mode)
+        .Configure(options => options.AllowUnsafeOptionValues = true)
+        .SetMutableSegmentMaxItemCount(segmentSize);
+    using (WriteATailAfterAMove(Factory(), segmentSize, tail))
+    {
+    }
+    // The close discards the recorded next segment, so the tail stays in the mutable segment
+    // instead of a read-only segment that waits for a merge.
+    using var reopened = Factory().Open();
+    Assert.That(reopened.Maintenance.ReadOnlySegments, Has.Count.EqualTo(1));
+    Assert.That(reopened.Maintenance.ReadOnlySegments[0].Length, Is.EqualTo(segmentSize));
+    Assert.That(reopened.Maintenance.MutableSegment.Length, Is.EqualTo(tail));
+    AssertRecords(reopened, segmentSize + tail);
+  }
+
+  [TestCase(WriteAheadLogMode.Private)]
+  [TestCase(WriteAheadLogMode.Shared)]
+  public async Task APowerLossReloadsTheMutableSegmentOfARecordedNextSegmentAsReadOnly(WriteAheadLogMode mode)
+  {
+    const int segmentSize = 10;
+    const int tail = 5;
+    var files = new PowerLossFileStreamProvider();
+    ZoneTreeFactory<int, int> Factory(IFileStreamProvider provider) => MutableSegmentRotationTests.Factory(provider, mode)
+        .Configure(options => options.AllowUnsafeOptionValues = true)
+        .SetMutableSegmentMaxItemCount(segmentSize);
+    using var tree = WriteATailAfterAMove(Factory(files), segmentSize, tail);
+    await tree.SyncWalAsync();
+    // Without a close, the recording of the next segment stands: the tail reloads read-only.
+    using var recovered = Factory(files.SimulatePowerLoss()).Open();
+    Assert.That(recovered.Maintenance.ReadOnlySegments, Has.Count.EqualTo(2));
+    Assert.That(recovered.Maintenance.ReadOnlySegments.Sum(x => x.Length), Is.EqualTo(segmentSize + tail));
+    Assert.That(recovered.Maintenance.MutableSegment.Length, Is.Zero);
+    AssertRecords(recovered, segmentSize + tail);
+  }
+
   [TestCase(WriteAheadLogMode.Private)]
   [TestCase(WriteAheadLogMode.Shared)]
   public void TheOpIndexKeepsGrowingAfterAMergeDroppedTheSegmentWals(WriteAheadLogMode mode)

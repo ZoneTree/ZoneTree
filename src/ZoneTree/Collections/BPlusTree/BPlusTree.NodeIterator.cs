@@ -4,43 +4,79 @@ namespace ZoneTree.Collections;
 
 public sealed partial class BPlusTree<TKey, TValue>
 {
+  /// <summary>
+  /// Iterates a copy of a leaf, and moves to other leaves by copying them into the same arrays.
+  /// The arrays are kept from leaf to leaf, so moves and seeks allocate only to fit a larger leaf.
+  /// </summary>
   public sealed class NodeIterator
   {
-    public LeafNode Node { get; }
+    public LeafNode Node { get; private set; }
 
-    public TKey[] Keys { get; }
+    /// <summary>
+    /// The copied keys of the leaf. Only the first <see cref="Length"/> keys belong to it.
+    /// </summary>
+    public TKey[] Keys => keys;
 
-    public TValue[] Values { get; }
+    /// <summary>
+    /// The copied values of the leaf. Only the first <see cref="Length"/> values belong to it.
+    /// </summary>
+    public TValue[] Values => values;
 
-    public TKey CurrentKey => Keys[CurrentIndex];
+    /// <summary>
+    /// The number of records copied from the leaf.
+    /// </summary>
+    public int Length { get; private set; }
 
-    public TValue CurrentValue => Values[CurrentIndex];
+    public TKey CurrentKey => keys[CurrentIndex];
 
-    public bool HasCurrent => CurrentIndex >= 0 && CurrentIndex < Keys.Length;
+    public TValue CurrentValue => values[CurrentIndex];
+
+    public bool HasCurrent => CurrentIndex >= 0 && CurrentIndex < Length;
+
+    /// <summary>
+    /// The index of the current record in <see cref="Keys"/> and <see cref="Values"/>.
+    /// </summary>
+    public int Position => CurrentIndex;
 
     int CurrentIndex = -1;
 
+    TKey[] keys = Array.Empty<TKey>();
+
+    TValue[] values = Array.Empty<TValue>();
+
     readonly BPlusTree<TKey, TValue> Tree;
 
-    public NodeIterator(
-        BPlusTree<TKey, TValue> tree,
-        LeafNode leafNode,
-        TKey[] keys,
-        TValue[] values)
+    public NodeIterator(BPlusTree<TKey, TValue> tree)
     {
       Tree = tree;
-      Node = leafNode;
-      Keys = keys;
-      Values = values;
     }
 
-    public NodeIterator GetPreviousNodeIterator()
+    /// <summary>
+    /// Copies the leaf and moves before its first record.
+    /// The caller holds the top-level read lock.
+    /// </summary>
+    internal void Load(LeafNode leaf)
+    {
+      Length = leaf.CopyRecords(ref keys, ref values);
+      Node = leaf;
+      CurrentIndex = -1;
+    }
+
+    /// <summary>
+    /// Copies the previous leaf and moves before its first record. Without a
+    /// previous leaf, it returns false and keeps the copy of the current leaf.
+    /// </summary>
+    public bool MoveToPreviousNode()
     {
       var topLevelLocker = Tree.TopLevelLocker;
       try
       {
         topLevelLocker.ReadLock();
-        return Node.Previous?.GetIterator(Tree);
+        var previous = Node.Previous;
+        if (previous == null)
+          return false;
+        Load(previous);
+        return true;
       }
       finally
       {
@@ -48,13 +84,21 @@ public sealed partial class BPlusTree<TKey, TValue>
       }
     }
 
-    public NodeIterator GetNextNodeIterator()
+    /// <summary>
+    /// Copies the next leaf and moves before its first record. Without a
+    /// next leaf, it returns false and keeps the copy of the current leaf.
+    /// </summary>
+    public bool MoveToNextNode()
     {
       var topLevelLocker = Tree.TopLevelLocker;
       try
       {
         topLevelLocker.ReadLock();
-        return Node.Next?.GetIterator(Tree);
+        var next = Node.Next;
+        if (next == null)
+          return false;
+        Load(next);
+        return true;
       }
       finally
       {
@@ -64,7 +108,7 @@ public sealed partial class BPlusTree<TKey, TValue>
 
     public bool HasNext()
     {
-      return CurrentIndex + 1 < Keys.Length;
+      return CurrentIndex + 1 < Length;
     }
 
     public bool Next()
@@ -72,7 +116,7 @@ public sealed partial class BPlusTree<TKey, TValue>
       if (!HasNext())
         return false;
       ++CurrentIndex;
-      return CurrentIndex < Keys.Length;
+      return CurrentIndex < Length;
     }
 
     public bool HasPrevious()
@@ -88,6 +132,15 @@ public sealed partial class BPlusTree<TKey, TValue>
       return CurrentIndex >= 0;
     }
 
+    /// <summary>
+    /// Moves by the offset within the copy of the leaf.
+    /// The caller keeps the position on a record of the leaf.
+    /// </summary>
+    public void Skip(int offset)
+    {
+      CurrentIndex += offset;
+    }
+
     public void SeekBegin()
     {
       CurrentIndex = 0;
@@ -95,32 +148,23 @@ public sealed partial class BPlusTree<TKey, TValue>
 
     public void SeekEnd()
     {
-      CurrentIndex = Keys.Length - 1;
+      CurrentIndex = Length - 1;
     }
 
     /// <summary>
     /// Positions at the last key smaller or equal than the key,
     /// or before the first key when there is none.
     /// </summary>
-    public NodeIterator SeekLastKeySmallerOrEqual(
+    public void SeekLastKeySmallerOrEqual(
         IRefComparer<TKey> comparer, in TKey key)
     {
-      var iterator = this;
       while (true)
       {
-        var pos =
-            iterator.GetLastSmallerOrEqualPosition(comparer, in key);
-        if (pos == -1)
-        {
-          var previous = iterator.GetPreviousNodeIterator();
-          if (previous != null)
-          {
-            iterator = previous;
-            continue;
-          }
-        }
-        iterator.CurrentIndex = pos;
-        return iterator;
+        var pos = GetLastSmallerOrEqualPosition(comparer, in key);
+        if (pos == -1 && MoveToPreviousNode())
+          continue;
+        CurrentIndex = pos;
+        return;
       }
     }
 
@@ -128,25 +172,16 @@ public sealed partial class BPlusTree<TKey, TValue>
     /// Positions at the first key greater or equal than the key,
     /// or after the last key when there is none.
     /// </summary>
-    public NodeIterator SeekFirstKeyGreaterOrEqual(
+    public void SeekFirstKeyGreaterOrEqual(
         IRefComparer<TKey> comparer, in TKey key)
     {
-      var iterator = this;
       while (true)
       {
-        var pos =
-            iterator.GetFirstGreaterOrEqualPosition(comparer, in key);
-        if (pos == iterator.Keys.Length)
-        {
-          var next = iterator.GetNextNodeIterator();
-          if (next != null)
-          {
-            iterator = next;
-            continue;
-          }
-        }
-        iterator.CurrentIndex = pos;
-        return iterator;
+        var pos = GetFirstGreaterOrEqualPosition(comparer, in key);
+        if (pos == Length && MoveToNextNode())
+          continue;
+        CurrentIndex = pos;
+        return;
       }
     }
 
@@ -159,7 +194,7 @@ public sealed partial class BPlusTree<TKey, TValue>
     public int GetLastSmallerOrEqualPosition(
         IRefComparer<TKey> comparer, in TKey key)
         => BinarySearchAlgorithms
-            .LastSmallerOrEqualPosition(Keys, 0, Keys.Length - 1, comparer, in key);
+            .LastSmallerOrEqualPosition(keys, 0, Length - 1, comparer, in key);
 
     /// <summary>
     /// Finds the position of element that is greater or equal than key.
@@ -170,6 +205,6 @@ public sealed partial class BPlusTree<TKey, TValue>
     public int GetFirstGreaterOrEqualPosition(
         IRefComparer<TKey> comparer, in TKey key)
         => BinarySearchAlgorithms
-            .FirstGreaterOrEqualPosition(Keys, 0, Keys.Length - 1, comparer, in key);
+            .FirstGreaterOrEqualPosition(keys, 0, Length - 1, comparer, in key);
   }
 }

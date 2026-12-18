@@ -57,11 +57,12 @@ public sealed partial class BPlusTree<TKey, TValue>
     }
 
     /// <summary>
-    /// Returns an iterator over a copy of the leaf. The leaf is copied without locking it, as reads find records, so
-    /// iterators created at the same time do not queue on the leaf's lock. A copy that a concurrent change may have
-    /// torn is discarded. Only a leaf that writers keep changing is copied under its lock.
+    /// Copies the leaf's records into arrays that the caller keeps from leaf to leaf, and returns their count. The
+    /// leaf is copied without locking it, as reads find records, so iterators copying it at the same time do not
+    /// queue on the leaf's lock. A copy that a concurrent change may have torn is discarded. Only a leaf that writers
+    /// keep changing is copied under its lock.
     /// </summary>
-    public NodeIterator GetIterator(BPlusTree<TKey, TValue> tree)
+    public int CopyRecords(ref TKey[] keys, ref TValue[] values)
     {
       var spinWait = new SpinWait();
       for (var i = 0; i < MaximumOptimisticReadCount; ++i)
@@ -72,16 +73,15 @@ public sealed partial class BPlusTree<TKey, TValue>
           spinWait.SpinOnce();
           continue;
         }
-        var (keys, values) = CopyRecords();
+        var length = CopyRecordsOnce(ref keys, ref values);
         if (IsUnchangedSince(version))
-          return new NodeIterator(tree, this, keys, values);
+          return length;
       }
 
       try
       {
         ReadLock();
-        var (keys, values) = CopyRecords();
-        return new NodeIterator(tree, this, keys, values);
+        return CopyRecordsOnce(ref keys, ref values);
       }
       finally
       {
@@ -90,19 +90,22 @@ public sealed partial class BPlusTree<TKey, TValue>
     }
 
     /// <summary>
-    /// Copies the leaf's records. An empty leaf, the usual state of a settled tree's mutable segment, shares empty
-    /// arrays, because iterators never write into them.
+    /// Copies the leaf's records once, without checking for a concurrent change. Arrays that do not fit the records
+    /// are replaced. The first arrays fit the first leaf exactly, so an iterator that stays on one leaf allocates no
+    /// more than it copies. Later arrays fit a full leaf, so they are replaced at most once more.
     /// </summary>
-    (TKey[] Keys, TValue[] Values) CopyRecords()
+    int CopyRecordsOnce(ref TKey[] keys, ref TValue[] values)
     {
       var length = Length;
-      if (length == 0)
-        return (Array.Empty<TKey>(), Array.Empty<TValue>());
-      var keys = new TKey[length];
-      var values = new TValue[length];
+      if (length > keys.Length)
+      {
+        var size = keys.Length == 0 ? length : Keys.Length;
+        keys = new TKey[size];
+        values = new TValue[size];
+      }
       Array.Copy(Keys, 0, keys, 0, length);
       Array.Copy(Values, 0, values, 0, length);
-      return (keys, values);
+      return length;
     }
 
     public FrozenNodeIterator CreateFrozenIterator()

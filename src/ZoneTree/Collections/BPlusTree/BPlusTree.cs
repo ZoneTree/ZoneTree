@@ -97,14 +97,20 @@ public sealed partial class BPlusTree<TKey, TValue>
     TopLevelLocker.WriteUnlock();
   }
 
-  public NodeIterator GetIteratorWithLastKeySmallerOrEqual(in TKey key)
+  /// <summary>
+  /// Returns an iterator at the last key smaller than or equal to the key, or before the first key when there is
+  /// none. It copies the leaf into the given iterator, which keeps its arrays, or into a new one when none is given.
+  /// </summary>
+  public NodeIterator GetIteratorWithLastKeySmallerOrEqual(in TKey key, NodeIterator iterator = null)
   {
     var topLevelLocker = TopLevelLocker;
     try
     {
       topLevelLocker.ReadLock();
-      var iterator = GetLeafNode(key).GetIterator(this);
-      return iterator.SeekLastKeySmallerOrEqual(Comparer, in key);
+      iterator ??= new NodeIterator(this);
+      iterator.Load(GetLeafNode(key));
+      iterator.SeekLastKeySmallerOrEqual(Comparer, in key);
+      return iterator;
     }
     finally
     {
@@ -112,14 +118,20 @@ public sealed partial class BPlusTree<TKey, TValue>
     }
   }
 
-  public NodeIterator GetIteratorWithFirstKeyGreaterOrEqual(in TKey key)
+  /// <summary>
+  /// Returns an iterator at the first key greater than or equal to the key, or after the last key when there is
+  /// none. It copies the leaf into the given iterator, which keeps its arrays, or into a new one when none is given.
+  /// </summary>
+  public NodeIterator GetIteratorWithFirstKeyGreaterOrEqual(in TKey key, NodeIterator iterator = null)
   {
     var topLevelLocker = TopLevelLocker;
     try
     {
       topLevelLocker.ReadLock();
-      var iterator = GetLeafNode(key).GetIterator(this);
-      return iterator.SeekFirstKeyGreaterOrEqual(Comparer, in key);
+      iterator ??= new NodeIterator(this);
+      iterator.Load(GetLeafNode(key));
+      iterator.SeekFirstKeyGreaterOrEqual(Comparer, in key);
+      return iterator;
     }
     finally
     {
@@ -139,13 +151,19 @@ public sealed partial class BPlusTree<TKey, TValue>
     return iterator.SeekFirstKeyGreaterOrEqual(Comparer, in key);
   }
 
-  public NodeIterator GetFirstIterator()
+  /// <summary>
+  /// Returns an iterator before the first key. It copies the first leaf into the
+  /// given iterator, which keeps its arrays, or into a new one when none is given.
+  /// </summary>
+  public NodeIterator GetFirstIterator(NodeIterator iterator = null)
   {
     var topLevelLocker = TopLevelLocker;
     try
     {
       topLevelLocker.ReadLock();
-      return FirstLeafNode.GetIterator(this);
+      iterator ??= new NodeIterator(this);
+      iterator.Load(FirstLeafNode);
+      return iterator;
     }
     finally
     {
@@ -158,13 +176,19 @@ public sealed partial class BPlusTree<TKey, TValue>
     return FirstLeafNode.CreateFrozenIterator();
   }
 
-  public NodeIterator GetLastIterator()
+  /// <summary>
+  /// Returns an iterator before the first key of the last leaf. It copies the last
+  /// leaf into the given iterator, which keeps its arrays, or into a new one when none is given.
+  /// </summary>
+  public NodeIterator GetLastIterator(NodeIterator iterator = null)
   {
     var topLevelLocker = TopLevelLocker;
     try
     {
       topLevelLocker.ReadLock();
-      return LastLeafNode.GetIterator(this);
+      iterator ??= new NodeIterator(this);
+      iterator.Load(LastLeafNode);
+      return iterator;
     }
     finally
     {

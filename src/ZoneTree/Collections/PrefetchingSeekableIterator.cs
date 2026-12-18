@@ -10,7 +10,8 @@ public delegate int ReadEntriesDelegate<TKey, TValue>(
     int destinationIndex,
     BlockPin blockPin);
 
-public sealed class PrefetchingSeekableIterator<TKey, TValue> : ISeekableIterator<TKey, TValue>
+public sealed class PrefetchingSeekableIterator<TKey, TValue>
+    : ISeekableIterator<TKey, TValue>, IBufferedSeekableIterator<TKey, TValue>
 {
   readonly IIndexedReader<TKey, TValue> IndexedReader;
 
@@ -99,17 +100,22 @@ public sealed class PrefetchingSeekableIterator<TKey, TValue> : ISeekableIterato
   /// </summary>
   /// <remarks>
   /// The buffer holds until the iterator reads past it. A caller that reads records from
-  /// it moves past them with <see cref="Skip(long)"/>.
+  /// it moves past them with <see cref="SkipInBuffer(int)"/>.
   /// </remarks>
-  public int PeekBuffer(bool isReverse, out TKey[] bufferKeys, out TValue[] bufferValues, out int index)
+  public int PeekBuffer(bool isReverse, out TKey[] keys, out TValue[] values, out int index)
   {
     EnsureHasCurrent();
     EnsureBufferContainsPosition();
-    bufferKeys = keys;
-    bufferValues = values;
+    keys = this.keys;
+    values = this.values;
     index = (int)(position - bufferStart);
     return isReverse ? index + 1 : bufferLength - index;
   }
+
+  /// <summary>
+  /// Moves by the offset onto one of the records that <see cref="PeekBuffer"/> returned.
+  /// </summary>
+  public void SkipInBuffer(int offset) => Skip(offset);
 
   public bool IsBeginningOfAPart => IndexedReader.IsBeginningOfAPart(position);
 

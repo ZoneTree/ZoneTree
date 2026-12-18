@@ -1,7 +1,7 @@
 namespace ZoneTree.Collections;
 
 public sealed class BPlusTreeSeekableIterator<TKey, TValue>
-    : ISeekableIterator<TKey, TValue>
+    : ISeekableIterator<TKey, TValue>, IBufferedSeekableIterator<TKey, TValue>
 {
   public TKey CurrentKey =>
       HasCurrent ?
@@ -27,6 +27,11 @@ public sealed class BPlusTreeSeekableIterator<TKey, TValue>
 
   BPlusTree<TKey, TValue>.NodeIterator CurrentNode;
 
+  // Every move and seek copies its leaf into this iterator's arrays, so they do not
+  // allocate once the arrays fit a full leaf. A seek that finds the tree empty clears
+  // CurrentNode but keeps this. Null until the iterator first copies a leaf.
+  BPlusTree<TKey, TValue>.NodeIterator NodeIterator;
+
   // The first leaf is opened on first use. Iterators are usually positioned
   // by a seek, so opening it up front would be wasted work.
   bool IsPositioned;
@@ -50,7 +55,7 @@ public sealed class BPlusTreeSeekableIterator<TKey, TValue>
   bool EnsurePositioned()
   {
     if (!IsPositioned && !PositionOnEmptyTree())
-      CurrentNode = BPlusTree.GetFirstIterator();
+      CurrentNode = NodeIterator = BPlusTree.GetFirstIterator(NodeIterator);
     return CurrentNode != null;
   }
 
@@ -61,12 +66,10 @@ public sealed class BPlusTreeSeekableIterator<TKey, TValue>
     if (CurrentNode.Next())
       return true;
 
-    var nextNode = CurrentNode.GetNextNodeIterator();
-    if (nextNode == null)
+    if (!CurrentNode.MoveToNextNode())
       return false;
-    nextNode.SeekBegin();
-    CurrentNode = nextNode;
-    return nextNode.HasCurrent;
+    CurrentNode.SeekBegin();
+    return CurrentNode.HasCurrent;
   }
 
   public bool Prev()
@@ -76,19 +79,48 @@ public sealed class BPlusTreeSeekableIterator<TKey, TValue>
     if (CurrentNode.Previous())
       return true;
 
-    var prevNode = CurrentNode.GetPreviousNodeIterator();
-    if (prevNode == null)
+    if (!CurrentNode.MoveToPreviousNode())
       return false;
-    prevNode.SeekEnd();
-    CurrentNode = prevNode;
-    return prevNode.HasCurrent;
+    CurrentNode.SeekEnd();
+    return CurrentNode.HasCurrent;
+  }
+
+  /// <summary>
+  /// Returns the copy of the current leaf: the index of the current record in it, and the
+  /// number of records from the current one on in the direction of the iteration. Forward,
+  /// they are the records at the index and after it; in reverse, the records at the index
+  /// and before it.
+  /// </summary>
+  /// <remarks>
+  /// The copy holds until the iterator moves to another leaf or seeks. A caller that
+  /// reads records from it moves past them with <see cref="SkipInBuffer(int)"/>.
+  /// </remarks>
+  public int PeekBuffer(bool isReverse, out TKey[] keys, out TValue[] values, out int index)
+  {
+    if (!HasCurrent)
+      throw new IndexOutOfRangeException(
+          "Iterator is not in a valid position. Have you forgotten to call Next() or Prev()?");
+    var node = CurrentNode;
+    keys = node.Keys;
+    values = node.Values;
+    index = node.Position;
+    return isReverse ? index + 1 : node.Length - index;
+  }
+
+  /// <summary>
+  /// Moves by the offset within the copy of the current leaf, onto one
+  /// of the records that <see cref="PeekBuffer"/> returned.
+  /// </summary>
+  public void SkipInBuffer(int offset)
+  {
+    CurrentNode.Skip(offset);
   }
 
   public bool SeekBegin()
   {
     if (PositionOnEmptyTree())
       return false;
-    CurrentNode = BPlusTree.GetFirstIterator();
+    CurrentNode = NodeIterator = BPlusTree.GetFirstIterator(NodeIterator);
     CurrentNode.SeekBegin();
     return HasCurrent;
   }
@@ -97,7 +129,7 @@ public sealed class BPlusTreeSeekableIterator<TKey, TValue>
   {
     if (PositionOnEmptyTree())
       return false;
-    CurrentNode = BPlusTree.GetLastIterator();
+    CurrentNode = NodeIterator = BPlusTree.GetLastIterator(NodeIterator);
     CurrentNode.SeekEnd();
     return HasCurrent;
   }
@@ -106,7 +138,7 @@ public sealed class BPlusTreeSeekableIterator<TKey, TValue>
   {
     if (PositionOnEmptyTree())
       return false;
-    CurrentNode = BPlusTree.GetIteratorWithFirstKeyGreaterOrEqual(in key);
+    CurrentNode = NodeIterator = BPlusTree.GetIteratorWithFirstKeyGreaterOrEqual(in key, NodeIterator);
     return HasCurrent;
   }
 
@@ -114,7 +146,7 @@ public sealed class BPlusTreeSeekableIterator<TKey, TValue>
   {
     if (PositionOnEmptyTree())
       return false;
-    CurrentNode = BPlusTree.GetIteratorWithLastKeySmallerOrEqual(in key);
+    CurrentNode = NodeIterator = BPlusTree.GetIteratorWithLastKeySmallerOrEqual(in key, NodeIterator);
     return HasCurrent;
   }
 
