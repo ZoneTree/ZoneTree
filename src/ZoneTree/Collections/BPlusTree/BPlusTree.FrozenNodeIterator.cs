@@ -4,9 +4,13 @@ namespace ZoneTree.Collections;
 
 public sealed partial class BPlusTree<TKey, TValue>
 {
+  /// <summary>
+  /// Iterates the records of a leaf of a read-only tree in place, and moves to other leaves
+  /// without allocating, so one iterator serves every leaf and seek of a scan.
+  /// </summary>
   public sealed class FrozenNodeIterator
   {
-    public LeafNode Node { get; }
+    public LeafNode Node { get; private set; }
 
     public TKey CurrentKey => Node.Keys[CurrentIndex];
 
@@ -26,14 +30,39 @@ public sealed partial class BPlusTree<TKey, TValue>
       Node = leafNode;
     }
 
-    public FrozenNodeIterator GetPreviousNodeIterator()
+    /// <summary>
+    /// Moves to the leaf, before its first record.
+    /// </summary>
+    internal void Load(LeafNode leaf)
     {
-      return Node.Previous?.CreateFrozenIterator();
+      Node = leaf;
+      CurrentIndex = -1;
     }
 
-    public FrozenNodeIterator GetNextNodeIterator()
+    /// <summary>
+    /// Moves to the previous leaf, before its first record. Without a
+    /// previous leaf, it returns false and keeps its position.
+    /// </summary>
+    public bool MoveToPreviousNode()
     {
-      return Node.Next?.CreateFrozenIterator();
+      var previous = Node.Previous;
+      if (previous == null)
+        return false;
+      Load(previous);
+      return true;
+    }
+
+    /// <summary>
+    /// Moves to the next leaf, before its first record. Without a
+    /// next leaf, it returns false and keeps its position.
+    /// </summary>
+    public bool MoveToNextNode()
+    {
+      var next = Node.Next;
+      if (next == null)
+        return false;
+      Load(next);
+      return true;
     }
 
     public bool HasNext()
@@ -85,25 +114,16 @@ public sealed partial class BPlusTree<TKey, TValue>
     /// Positions at the last key smaller or equal than the key,
     /// or before the first key when there is none.
     /// </summary>
-    public FrozenNodeIterator SeekLastKeySmallerOrEqual(
+    public void SeekLastKeySmallerOrEqual(
         IRefComparer<TKey> comparer, in TKey key)
     {
-      var iterator = this;
       while (true)
       {
-        var pos =
-            iterator.GetLastSmallerOrEqualPosition(comparer, in key);
-        if (pos == -1)
-        {
-          var previous = iterator.GetPreviousNodeIterator();
-          if (previous != null)
-          {
-            iterator = previous;
-            continue;
-          }
-        }
-        iterator.CurrentIndex = pos;
-        return iterator;
+        var pos = GetLastSmallerOrEqualPosition(comparer, in key);
+        if (pos == -1 && MoveToPreviousNode())
+          continue;
+        CurrentIndex = pos;
+        return;
       }
     }
 
@@ -111,25 +131,16 @@ public sealed partial class BPlusTree<TKey, TValue>
     /// Positions at the first key greater or equal than the key,
     /// or after the last key when there is none.
     /// </summary>
-    public FrozenNodeIterator SeekFirstKeyGreaterOrEqual(
+    public void SeekFirstKeyGreaterOrEqual(
         IRefComparer<TKey> comparer, in TKey key)
     {
-      var iterator = this;
       while (true)
       {
-        var pos =
-            iterator.GetFirstGreaterOrEqualPosition(comparer, in key);
-        if (pos == iterator.Node.Length)
-        {
-          var next = iterator.GetNextNodeIterator();
-          if (next != null)
-          {
-            iterator = next;
-            continue;
-          }
-        }
-        iterator.CurrentIndex = pos;
-        return iterator;
+        var pos = GetFirstGreaterOrEqualPosition(comparer, in key);
+        if (pos == Node.Length && MoveToNextNode())
+          continue;
+        CurrentIndex = pos;
+        return;
       }
     }
 
