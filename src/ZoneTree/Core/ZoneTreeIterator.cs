@@ -35,7 +35,8 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
   // The run of the single iterator's records that the reads go through: the records from
   // RunIndex to RunEnd, exclusive, one step a record in the direction of the iteration.
   // The single iterator stays on RunStart, the first of them, and moves past the records
-  // read when the run closes. The keys are null when no run is open.
+  // read when the run closes. While several segments merge, the run that PeekRun returned
+  // last, which SkipRun reads the last record from. The keys are null when no run is open.
   TKey[] RunKeys;
 
   TValue[] RunValues;
@@ -505,7 +506,15 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
     // The second record of the heap is a child of the top.
     var items = heap.Items;
     var next = items.Length == 2 || HeapEntryComparer.Compare(in items[1], in items[2]) < 0 ? 1 : 2;
-    return CountRecordsBefore(keys, index, length, in items[next].Key);
+    var count = CountRecordsBefore(keys, index, length, in items[next].Key);
+    if (count > 0)
+    {
+      RunKeys = keys;
+      RunValues = values;
+      RunStart = RunIndex = index;
+      RunEnd = IsReverseIterator ? index - count : index + count;
+    }
+    return count;
   }
 
   /// <summary>
@@ -569,26 +578,32 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
   /// </summary>
   internal void SkipRun(int count)
   {
-    TKey key;
-    TValue value;
+    var keys = RunKeys;
+    var values = RunValues;
+    // The tree's disposal released the segments and the run.
+    if (keys == null)
+      return;
+    // The caller read the records from the arrays of the run, which hold the last one.
+    var step = IsReverseIterator ? -1 : 1;
+    var last = RunIndex + (count - 1) * step;
+    var key = keys[last];
+    var value = values[last];
     if (SingleIterator != null)
     {
-      // The records are those of the open run. The iterator moves past them when it closes.
-      var step = IsReverseIterator ? -1 : 1;
-      var last = RunIndex + (count - 1) * step;
-      key = RunKeys[last];
-      value = RunValues[last];
+      // The iterator moves past the records when the run closes.
       RunIndex = last + step;
       SingleIteratorChecksPrev = false;
     }
     else
     {
       var heap = Heap;
-      // The tree's disposal released the segments.
       if (heap == null || heap.Count == 0)
         return;
+      // The segment moves onto the last record read, and then past it.
       var segmentIndex = heap.Min.SegmentIndex;
-      ReadLastOfRun(SeekableIterators[segmentIndex], count, out key, out value);
+      if (count > 1)
+        ((IBufferedSeekableIterator<TKey, TValue>)SeekableIterators[segmentIndex]).SkipInBuffer(last - RunIndex);
+      DiscardRun();
       AdvanceTopSegment(segmentIndex);
       PrevKey = key;
       HasPrev = true;
@@ -600,24 +615,6 @@ public sealed class ZoneTreeIterator<TKey, TValue> : IZoneTreeIterator<TKey, TVa
     CurrentValue = value;
     HasCurrent = true;
     HasSeekKey = false;
-  }
-
-  /// <summary>
-  /// Moves a segment iterator onto the last record of a run that the caller
-  /// read from its buffer, and reads it.
-  /// </summary>
-  void ReadLastOfRun(ISeekableIterator<TKey, TValue> iterator, int count, out TKey key, out TValue value)
-  {
-    var offset = IsReverseIterator ? 1 - count : count - 1;
-    if (offset != 0)
-      ((IBufferedSeekableIterator<TKey, TValue>)iterator).SkipInBuffer(offset);
-    if (iterator is PrefetchingSeekableIterator<TKey, TValue> diskIterator)
-    {
-      diskIterator.ReadCurrent(out key, out value);
-      return;
-    }
-    key = iterator.CurrentKey;
-    value = iterator.CurrentValue;
   }
 
   void ReleaseResources()

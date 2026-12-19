@@ -139,16 +139,39 @@ public sealed partial class BPlusTree<TKey, TValue>
     }
   }
 
-  public FrozenNodeIterator GetFrozenIteratorWithLastKeySmallerOrEqual(in TKey key)
+  /// <summary>
+  /// Returns an iterator of the read-only tree at the last key smaller than or equal to the
+  /// key, or before the first key when there is none: the given iterator, or a new one when
+  /// none is given.
+  /// </summary>
+  public FrozenNodeIterator GetFrozenIteratorWithLastKeySmallerOrEqual(in TKey key, FrozenNodeIterator iterator = null)
   {
-    var iterator = GetFrozenLeafNode(key).CreateFrozenIterator();
-    return iterator.SeekLastKeySmallerOrEqual(Comparer, in key);
+    iterator = MoveFrozenIterator(iterator, GetFrozenLeafNode(key));
+    iterator.SeekLastKeySmallerOrEqual(Comparer, in key);
+    return iterator;
   }
 
-  public FrozenNodeIterator GetFrozenIteratorWithFirstKeyGreaterOrEqual(in TKey key)
+  /// <summary>
+  /// Returns an iterator of the read-only tree at the first key greater than or equal to the
+  /// key, or after the last key when there is none: the given iterator, or a new one when
+  /// none is given.
+  /// </summary>
+  public FrozenNodeIterator GetFrozenIteratorWithFirstKeyGreaterOrEqual(in TKey key, FrozenNodeIterator iterator = null)
   {
-    var iterator = GetFrozenLeafNode(key).CreateFrozenIterator();
-    return iterator.SeekFirstKeyGreaterOrEqual(Comparer, in key);
+    iterator = MoveFrozenIterator(iterator, GetFrozenLeafNode(key));
+    iterator.SeekFirstKeyGreaterOrEqual(Comparer, in key);
+    return iterator;
+  }
+
+  /// <summary>
+  /// Moves the iterator to the leaf, or creates one there when none is given.
+  /// </summary>
+  static FrozenNodeIterator MoveFrozenIterator(FrozenNodeIterator iterator, LeafNode leaf)
+  {
+    if (iterator == null)
+      return leaf.CreateFrozenIterator();
+    iterator.Load(leaf);
+    return iterator;
   }
 
   /// <summary>
@@ -171,9 +194,13 @@ public sealed partial class BPlusTree<TKey, TValue>
     }
   }
 
-  public FrozenNodeIterator GetFrozenFirstIterator()
+  /// <summary>
+  /// Returns an iterator of the read-only tree before its first key: the given iterator,
+  /// or a new one when none is given.
+  /// </summary>
+  public FrozenNodeIterator GetFrozenFirstIterator(FrozenNodeIterator iterator = null)
   {
-    return FirstLeafNode.CreateFrozenIterator();
+    return MoveFrozenIterator(iterator, FirstLeafNode);
   }
 
   /// <summary>
@@ -196,9 +223,13 @@ public sealed partial class BPlusTree<TKey, TValue>
     }
   }
 
-  public FrozenNodeIterator GetFrozenLastIterator()
+  /// <summary>
+  /// Returns an iterator of the read-only tree before the first key of its last leaf:
+  /// the given iterator, or a new one when none is given.
+  /// </summary>
+  public FrozenNodeIterator GetFrozenLastIterator(FrozenNodeIterator iterator = null)
   {
-    return LastLeafNode.CreateFrozenIterator();
+    return MoveFrozenIterator(iterator, LastLeafNode);
   }
 
   public void SetNextOpIndex(long nextId)

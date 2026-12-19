@@ -25,6 +25,8 @@ public sealed class FrozenBPlusTreeSeekableIterator<TKey, TValue>
 
   readonly BPlusTree<TKey, TValue> BPlusTree;
 
+  // Created on first use, and then moved from leaf to leaf and seek to
+  // seek, so the moves and the seeks of the iterator allocate nothing.
   BPlusTree<TKey, TValue>.FrozenNodeIterator CurrentNode;
 
   // The first leaf is opened on first use. Iterators are usually positioned
@@ -40,7 +42,7 @@ public sealed class FrozenBPlusTreeSeekableIterator<TKey, TValue>
   {
     if (IsPositioned)
       return;
-    CurrentNode = BPlusTree.GetFrozenFirstIterator();
+    CurrentNode = BPlusTree.GetFrozenFirstIterator(CurrentNode);
     IsPositioned = true;
   }
 
@@ -50,12 +52,10 @@ public sealed class FrozenBPlusTreeSeekableIterator<TKey, TValue>
     if (CurrentNode.Next())
       return true;
 
-    var nextNode = CurrentNode.GetNextNodeIterator();
-    if (nextNode == null)
+    if (!CurrentNode.MoveToNextNode())
       return false;
-    nextNode.SeekBegin();
-    CurrentNode = nextNode;
-    return nextNode.HasCurrent;
+    CurrentNode.SeekBegin();
+    return CurrentNode.HasCurrent;
   }
 
   public bool Prev()
@@ -64,12 +64,10 @@ public sealed class FrozenBPlusTreeSeekableIterator<TKey, TValue>
     if (CurrentNode.Previous())
       return true;
 
-    var prevNode = CurrentNode.GetPreviousNodeIterator();
-    if (prevNode == null)
+    if (!CurrentNode.MoveToPreviousNode())
       return false;
-    CurrentNode = prevNode;
-    prevNode.SeekEnd();
-    return prevNode.HasCurrent;
+    CurrentNode.SeekEnd();
+    return CurrentNode.HasCurrent;
   }
 
   /// <summary>
@@ -107,7 +105,7 @@ public sealed class FrozenBPlusTreeSeekableIterator<TKey, TValue>
   public bool SeekBegin()
   {
     IsPositioned = true;
-    CurrentNode = BPlusTree.GetFrozenFirstIterator();
+    CurrentNode = BPlusTree.GetFrozenFirstIterator(CurrentNode);
     CurrentNode.SeekBegin();
     return HasCurrent;
   }
@@ -115,7 +113,7 @@ public sealed class FrozenBPlusTreeSeekableIterator<TKey, TValue>
   public bool SeekEnd()
   {
     IsPositioned = true;
-    CurrentNode = BPlusTree.GetFrozenLastIterator();
+    CurrentNode = BPlusTree.GetFrozenLastIterator(CurrentNode);
     CurrentNode.SeekEnd();
     return HasCurrent;
   }
@@ -123,14 +121,14 @@ public sealed class FrozenBPlusTreeSeekableIterator<TKey, TValue>
   public bool SeekToFirstGreaterOrEqualElement(in TKey key)
   {
     IsPositioned = true;
-    CurrentNode = BPlusTree.GetFrozenIteratorWithFirstKeyGreaterOrEqual(in key);
+    CurrentNode = BPlusTree.GetFrozenIteratorWithFirstKeyGreaterOrEqual(in key, CurrentNode);
     return HasCurrent;
   }
 
   public bool SeekToLastSmallerOrEqualElement(in TKey key)
   {
     IsPositioned = true;
-    CurrentNode = BPlusTree.GetFrozenIteratorWithLastKeySmallerOrEqual(in key);
+    CurrentNode = BPlusTree.GetFrozenIteratorWithLastKeySmallerOrEqual(in key, CurrentNode);
     return HasCurrent;
   }
 
