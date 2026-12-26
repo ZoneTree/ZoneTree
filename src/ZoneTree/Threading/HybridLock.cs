@@ -780,6 +780,7 @@ public sealed class HybridLock
       }
       var cancelled = false;
       var taken = false;
+      var gaveUp = false;
       lock (Lock)
       {
         // Checked again here, so a cancellation after the check finds the waiter queued.
@@ -787,6 +788,14 @@ public sealed class HybridLock
           cancelled = true;
         else
           taken = Lock.TakeOrQueue(this, woken: true, front: true);
+        // A cancellation callback that ran before the waiter queued again found it woken and
+        // left it, so the queued waiter gives up here. This needs the queue lock: without it,
+        // a release can give the waiter the lock, and its caller can return it for reuse.
+        if (!cancelled && !taken && Token.IsCancellationRequested && TryGiveUp())
+        {
+          Lock.Unlink(this);
+          gaveUp = true;
+        }
       }
       if (cancelled)
       {
@@ -799,12 +808,11 @@ public sealed class HybridLock
         Status = Granted;
         Completion.SetResult(true);
       }
-      // A cancellation callback that ran before the waiter queued again found it woken and
-      // left it, so the queued waiter gives up here.
-      else if (Token.IsCancellationRequested)
+      else if (gaveUp)
       {
-        OnCancelled();
+        Completion.SetException(new OperationCanceledException(Token));
       }
+      // Otherwise the waiter is queued and may already serve another call. Do not touch it.
     }
 
     public HybridLockScope GetResult(short token)
