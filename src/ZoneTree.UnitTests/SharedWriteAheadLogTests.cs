@@ -682,6 +682,26 @@ public sealed class SharedWriteAheadLogTests
     }
   }
 
+  [TestCase(WriteAheadLogMode.Shared)]
+  [TestCase(WriteAheadLogMode.AsyncShared)]
+  public void CloseDoesNotWaitForTheWriterInterval(WriteAheadLogMode mode)
+  {
+    var options = Options(mode);
+    var interval = TimeSpan.FromSeconds(10);
+    options.EnableSyncJob = true;
+    options.SyncJobInterval = interval;
+    options.EmptyQueuePollInterval = interval;
+    // The writer can miss the stop only in a short window, so close many times.
+    for (var round = 0; round < 5000; ++round)
+    {
+      var wal = Open(Provider(new PowerLossFileStreamProvider()), 1, options);
+      wal.Append(1, 2, 1);
+      var started = System.Diagnostics.Stopwatch.GetTimestamp();
+      wal.Dispose();
+      Assert.That(System.Diagnostics.Stopwatch.GetElapsedTime(started), Is.LessThan(interval), $"round {round}");
+    }
+  }
+
   [Test]
   public void RecordListEnumeratesEveryBlockInOrder()
   {
