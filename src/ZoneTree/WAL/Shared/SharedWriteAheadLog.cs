@@ -51,7 +51,11 @@ public sealed class SharedWriteAheadLog<TKey, TValue> : IWriteAheadLog<TKey, TVa
   public Task SyncAsync()
   {
     lock (LifecycleLock)
-      return Closed ? FinalSync : Store.RequestSync();
+      if (Closed) return FinalSync;
+    // In Shared mode the calling thread syncs. Holding the lock meanwhile would keep
+    // concurrent callers from sharing the sync. A close that begins now is safe: the
+    // store's final sync covers every write appended before it.
+    return Store.RequestSync();
   }
 
   public void MarkFrozen() => Frozen = true;

@@ -599,6 +599,90 @@ public sealed class SharedWriteAheadLogTests
   }
 
   [Test]
+  public async Task WaitersCoveredByASyncDoNotSyncAgainForLaterWrites()
+  {
+    const int waiterCount = 8;
+    var files = new PowerLossFileStreamProvider();
+    var options = Options(WriteAheadLogMode.Shared);
+    // A block or chunk rollover would make the appends below wait for the held sync.
+    options.CompressionBlockSize = 64 * 1024;
+    options.SharedModeOptions.MaximumChunkSize = 1024 * 1024;
+    using var wal = Open(Provider(files), 1, options);
+    using var entered = new SemaphoreSlim(0);
+    using var release = new SemaphoreSlim(0);
+    var mainSyncs = 0;
+    files.BeforeDiskSync = path =>
+    {
+      if (!path.EndsWith(".wal", StringComparison.Ordinal)) return;
+      Interlocked.Increment(ref mainSyncs);
+      entered.Release();
+      if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+    };
+    wal.Append(0, 0, 1);
+    var first = Task.Run(async () => await wal.SyncAsync());
+    var appended = 0;
+    var threads = new Thread[waiterCount];
+    var waiters = new Task[waiterCount];
+    try
+    {
+      Assert.That(await entered.WaitAsync(TimeSpan.FromSeconds(10)), Is.True);
+      for (var i = 0; i < waiterCount; ++i)
+      {
+        var index = i;
+        waiters[i] = Task.Factory.StartNew(() =>
+        {
+          threads[index] = Thread.CurrentThread;
+          wal.Append(index + 1, index + 1, index + 2);
+          Interlocked.Increment(ref appended);
+          wal.SyncAsync().GetAwaiter().GetResult();
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+      }
+      Assert.That(SpinWait.SpinUntil(() => Volatile.Read(ref appended) == waiterCount &&
+          threads.All(thread => (thread.ThreadState & ThreadState.WaitSleepJoin) != 0), TimeSpan.FromSeconds(10)), Is.True);
+      release.Release();
+      // The second sync covers every waiter. A write that comes during it is not theirs.
+      Assert.That(await entered.WaitAsync(TimeSpan.FromSeconds(10)), Is.True);
+      wal.Append(100, 100, 100);
+    }
+    finally { release.Release(100); }
+    await first;
+    await Task.WhenAll(waiters).WaitAsync(TimeSpan.FromSeconds(10));
+    files.BeforeDiskSync = null;
+    Assert.That(mainSyncs, Is.EqualTo(2));
+  }
+
+  [TestCase(WriteAheadLogMode.Shared, false)]
+  [TestCase(WriteAheadLogMode.Shared, true)]
+  [TestCase(WriteAheadLogMode.AsyncShared, false)]
+  [TestCase(WriteAheadLogMode.AsyncShared, true)]
+  public async Task SyncsRacingCloseCompleteAndKeepTheirWrites(WriteAheadLogMode mode, bool drop)
+  {
+    const int threadCount = 4;
+    var options = Options(mode);
+    options.EmptyQueuePollInterval = TimeSpan.FromMilliseconds(1);
+    for (var round = 0; round < 200; ++round)
+    {
+      var files = new PowerLossFileStreamProvider();
+      var wal = Open(Provider(files), 1, options);
+      using var start = new Barrier(threadCount + 1);
+      var syncs = Enumerable.Range(0, threadCount).Select(i => Task.Factory.StartNew(() =>
+      {
+        wal.Append(i, i, i + 1);
+        start.SignalAndWait();
+        for (var j = 0; j < 5; ++j) wal.SyncAsync().GetAwaiter().GetResult();
+      }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
+      start.SignalAndWait();
+      Thread.SpinWait(round * 20);
+      if (drop) wal.Drop();
+      else wal.Dispose();
+      await Task.WhenAll(syncs).WaitAsync(TimeSpan.FromSeconds(10));
+      if (drop) continue;
+      using var recovered = Open(Provider(files.SimulatePowerLoss()), 1, Options(mode));
+      Assert.That(recovered.ReadLogEntries(true, true, true).Keys, Is.EquivalentTo(Enumerable.Range(0, threadCount)));
+    }
+  }
+
+  [Test]
   public void RecordListEnumeratesEveryBlockInOrder()
   {
     var list = new SharedWalRecordList();
