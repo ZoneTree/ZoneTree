@@ -303,4 +303,61 @@ public sealed class MvccDurableVisibilityTests
     Assert.That(files.DiskSyncCount, Is.EqualTo(syncs));
     Assert.That(Read(tree, 1), Is.EqualTo(10));
   }
+
+  [TestCase(WriteAheadLogMode.Shared, false)]
+  [TestCase(WriteAheadLogMode.Shared, true)]
+  [TestCase(WriteAheadLogMode.AsyncShared, false)]
+  [TestCase(WriteAheadLogMode.AsyncShared, true)]
+  public async Task PowerLossKeepsCommitsThatConcurrentSyncsAcknowledged(WriteAheadLogMode mode, bool durableCommits)
+  {
+    const int threadCount = 8;
+    const int commitCount = 60;
+    var files = new PowerLossFileStreamProvider();
+    var images = new List<(PowerLossFileStreamProvider Files, int[] Acknowledged)>();
+    var acknowledged = new int[threadCount];
+    using (var tree = Factory(files, mode).CreateTransactional())
+    {
+      // Long enough for the other threads to commit and wait during a sync.
+      files.BeforeDiskSync = path => { if (IsJournal(path)) Thread.Sleep(1); };
+      var writers = Enumerable.Range(0, threadCount).Select(thread => Task.Factory.StartNew(() =>
+      {
+        for (var i = 1; i <= commitCount; ++i)
+        {
+          using var tx = tree.BeginTransaction();
+          tx.Upsert(thread, i);
+          tx.Upsert(threadCount + thread, i);
+          if (durableCommits && i % 2 == 0)
+            tx.CommitDurableAsync().GetAwaiter().GetResult();
+          else
+          {
+            tx.Commit();
+            tree.SyncWalAsync().GetAwaiter().GetResult();
+          }
+          Volatile.Write(ref acknowledged[thread], i);
+        }
+      }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
+      var all = Task.WhenAll(writers);
+      while (!all.IsCompleted)
+      {
+        // Read before the image is taken: the image must hold all of these commits.
+        var counts = Enumerable.Range(0, threadCount).Select(i => Volatile.Read(ref acknowledged[i])).ToArray();
+        images.Add((files.SimulatePowerLoss(), counts));
+        if (images.Count % 4 == 0)
+          tree.Maintenance.ZoneTree.Maintenance.MoveMutableSegmentForward();
+        await Task.WhenAny(all, Task.Delay(5));
+      }
+      await all;
+      images.Add((files.SimulatePowerLoss(), acknowledged));
+    }
+    foreach (var (image, counts) in images)
+    {
+      using var recovered = Factory(image, mode).OpenTransactional();
+      for (var thread = 0; thread < threadCount; ++thread)
+      {
+        var value = Read(recovered, thread) ?? 0;
+        Assert.That(value, Is.GreaterThanOrEqualTo(counts[thread]), "an acknowledged commit was lost");
+        Assert.That(Read(recovered, threadCount + thread) ?? 0, Is.EqualTo(value), "a commit was torn");
+      }
+    }
+  }
 }

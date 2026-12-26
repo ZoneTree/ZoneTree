@@ -355,11 +355,11 @@ internal sealed partial class SharedWalStore<TKey, TValue>
       else if (HasNewWrites && Volatile.Read(ref WrittenSequence) > SyncGroup.SyncedCount)
         try { SyncCore(Volatile.Read(ref WrittenSequence)); }
         catch { /* The failure is sticky and future explicit syncs report it. */ }
+      WakeWriter.Reset();
+      // Reset before checking the stop flag and the queue: a stop or a producer racing
+      // the wait either is visible here or leaves the wake signal set.
       if (!Running)
         break;
-      WakeWriter.Reset();
-      // Reset before checking the queue: a producer racing the wait either
-      // leaves work visible here or leaves the wake signal set.
       if (IsAsync && !Queue.IsEmpty)
         continue;
       var interval = IsAsync ? Options.EmptyQueuePollInterval :
